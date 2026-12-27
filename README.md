@@ -1,6 +1,4 @@
-# Safe Classroom Occupancy Decisions during Epidemics (DRL)
-
-Official code for *"Deep Reinforcement Learning for Safe Classroom Occupancy Decisions during Epidemics"* (E. Ondula and B. Krishnamachari, *IEEE Access*).
+# Classroom Occupancy Decisions during Epidemics (DRL)
 
 This repository implements the classroom occupancy Gymnasium environment (`campus_gym`), three deep reinforcement learning agents (Double DQN, Discrete PPO, Continuous PPO), analytical and planning baselines (Myopic, Critical Capacity, Rolling-Horizon DP, Clairvoyant DP), and a single-command pipeline to tune hyperparameters and reproduce all paper figures and LaTeX tables.
 
