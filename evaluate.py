@@ -40,12 +40,12 @@ import torch.nn as nn
 
 from config import (
     TOTAL_STUDENTS, MAX_WEEKS, NUM_ACTION_LEVELS, OMEGA_VALUES,
-    GLOBAL_SEED, EVAL_SEEDS_SINUSOIDAL, EVAL_SEEDS_DATA,
-    REAL_DATA_FILE, FIXED_ALPHA, FIXED_BETA,
-    SAFETY_Z, SAFETY_PERTURBATION_LEVELS, TRAIN_RISK_TYPE
+    EXTRA_REGIME_OMEGAS, GLOBAL_SEED, EVAL_SEEDS_SINUSOIDAL, EVAL_SEEDS_DATA,
+    REAL_DATA_FILE, FIXED_ALPHA, FIXED_BETA, GAMMA, REGIMES, RESULTS_DIR,
+    SAFETY_Z, SAFETY_PERTURBATION_LEVELS, TRAIN_RISK_TYPE, get_regime_params
 )
-from campus_gym.envs import ClassroomGymEnv
-from optimal_dp_policy import UpperBoundSolver
+from campus_gym.envs.campus_gym_env import ClassroomGymEnv, estimate_infected_students
+from optimal_dp_policy import UpperBoundSolver, argmax_smallest_tie
 
 # ============================================================
 # 0. CONFIGURATION
@@ -132,13 +132,14 @@ plt.rcParams.update({
 # ============================================================
 
 class QNetwork(nn.Module):
-    """Shared architecture for DQN, Online DQN, Double DQN."""
-    def __init__(self, input_dim=2, output_dim=3, hidden_dim=128):
+    """Shared architecture for DQN, Online DQN, Double DQN (supports relu/tanh)."""
+    def __init__(self, input_dim=2, output_dim=3, hidden_dim=128, activation="relu"):
         super().__init__()
         self.hidden_dim = hidden_dim
+        act_cls = nn.ReLU if str(activation).lower() == "relu" else nn.Tanh
         self.fc = nn.Sequential(
-            nn.Linear(input_dim, hidden_dim), nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
+            nn.Linear(input_dim, hidden_dim), act_cls(),
+            nn.Linear(hidden_dim, hidden_dim), act_cls(),
             nn.Linear(hidden_dim, output_dim)
         )
 
@@ -147,36 +148,38 @@ class QNetwork(nn.Module):
 
 
 class ActorCriticDiscrete(nn.Module):
-    """PPO-Discrete actor-critic (Softmax actor)."""
-    def __init__(self, state_dim=2, action_dim=3, hidden_dim=64):
+    """PPO-Discrete actor-critic (Softmax actor; supports tanh/relu)."""
+    def __init__(self, state_dim=2, action_dim=3, hidden_dim=64, activation="tanh"):
         super().__init__()
         self.hidden_dim = hidden_dim
+        act_cls = nn.Tanh if str(activation).lower() == "tanh" else nn.ReLU
         self.actor = nn.Sequential(
-            nn.Linear(state_dim, hidden_dim), nn.Tanh(),
-            nn.Linear(hidden_dim, hidden_dim), nn.Tanh(),
+            nn.Linear(state_dim, hidden_dim), act_cls(),
+            nn.Linear(hidden_dim, hidden_dim), act_cls(),
             nn.Linear(hidden_dim, action_dim), nn.Softmax(dim=-1)
         )
         self.critic = nn.Sequential(
-            nn.Linear(state_dim, hidden_dim), nn.Tanh(),
-            nn.Linear(hidden_dim, hidden_dim), nn.Tanh(),
+            nn.Linear(state_dim, hidden_dim), act_cls(),
+            nn.Linear(hidden_dim, hidden_dim), act_cls(),
             nn.Linear(hidden_dim, 1)
         )
 
 
 class ActorCriticContinuousBeta(nn.Module):
     """PPO-Continuous actor-critic with Beta distribution (ppo_continuous_new.py)."""
-    def __init__(self, state_dim=2, action_dim=1, hidden_dim=64):
+    def __init__(self, state_dim=2, action_dim=1, hidden_dim=64, activation="tanh"):
         super().__init__()
         self.hidden_dim = hidden_dim
+        act_cls = nn.Tanh if str(activation).lower() == "tanh" else nn.ReLU
         self.shared = nn.Sequential(
-            nn.Linear(state_dim, hidden_dim), nn.Tanh(),
-            nn.Linear(hidden_dim, hidden_dim), nn.Tanh(),
+            nn.Linear(state_dim, hidden_dim), act_cls(),
+            nn.Linear(hidden_dim, hidden_dim), act_cls(),
         )
         self.mean_head = nn.Linear(hidden_dim, action_dim)
         self.conc_head = nn.Linear(hidden_dim, action_dim)
         self.critic = nn.Sequential(
-            nn.Linear(state_dim, hidden_dim), nn.Tanh(),
-            nn.Linear(hidden_dim, hidden_dim), nn.Tanh(),
+            nn.Linear(state_dim, hidden_dim), act_cls(),
+            nn.Linear(hidden_dim, hidden_dim), act_cls(),
             nn.Linear(hidden_dim, 1)
         )
 
@@ -184,6 +187,28 @@ class ActorCriticContinuousBeta(nn.Module):
         h  = self.shared(state)
         mu = torch.clamp(torch.sigmoid(self.mean_head(h)), 1e-3, 1 - 1e-3)
         return mu
+
+
+class ActorCriticContinuousClippedNormal(nn.Module):
+    """PPO-Continuous actor-critic with unbounded Gaussian mean + clipped [0, 1] eval."""
+    def __init__(self, state_dim=2, action_dim=1, hidden_dim=64, activation="tanh", init_std=0.35):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        act_cls = nn.Tanh if str(activation).lower() == "tanh" else nn.ReLU
+        self.log_std = nn.Parameter(torch.full((1, action_dim), float(np.log(init_std))))
+        self.actor = nn.Sequential(
+            nn.Linear(state_dim, hidden_dim), act_cls(),
+            nn.Linear(hidden_dim, hidden_dim), act_cls(),
+            nn.Linear(hidden_dim, action_dim),
+        )
+        self.critic = nn.Sequential(
+            nn.Linear(state_dim, hidden_dim), act_cls(),
+            nn.Linear(hidden_dim, hidden_dim), act_cls(),
+            nn.Linear(hidden_dim, 1),
+        )
+
+    def get_mean_action(self, state):
+        return torch.clamp(self.actor(state), 0.0, 1.0)
 
 
 class ActorCriticContinuousNormal(nn.Module):
@@ -228,7 +253,196 @@ def _load_hidden_dim(artifact_dir, omega, default=128):
     return default
 
 
-def load_agent_policy(agent_name, omega, eval_risk_type):
+def make_myopic_policy(omega, alpha=FIXED_ALPHA, beta=FIXED_BETA,
+                       total_students=TOTAL_STUDENTS, num_action_levels=NUM_ACTION_LEVELS,
+                       use_continuous=False, closure_mode="reset",
+                       carryover_rate=0.30, exposure_mode="quadratic"):
+    """
+    Greedy one-step myopic policy aligned with ClassroomGymEnv cap, rounding,
+    and sensitivity modes. Ties break strictly toward the smallest capacity.
+    Set use_continuous=True for integer-resolution U_any = {0, ..., N}.
+    """
+    if use_continuous:
+        capacity_options = list(range(int(total_students) + 1))
+    else:
+        capacity_options = sorted(set(
+            int(c) for c in np.round(np.linspace(0, total_students, num_action_levels)).astype(int)
+        ))
+
+    def myopic_policy(infected, risk, week, omega=omega, alpha=alpha, beta=beta,
+                      caps=capacity_options, N=total_students,
+                      closure_mode=closure_mode, carryover_rate=carryover_rate,
+                      exposure_mode=exposure_mode):
+        vals = np.array([
+            omega * cap - (1.0 - omega) * estimate_infected_students(
+                infected, cap, risk, N, alpha, beta,
+                closure_mode=closure_mode,
+                carryover_rate=carryover_rate,
+                exposure_mode=exposure_mode,
+            )
+            for cap in caps
+        ], dtype=np.float64)
+        return float(caps[int(argmax_smallest_tie(vals, axis=0))])
+
+    return myopic_policy
+
+
+def make_cc_policy(alpha=FIXED_ALPHA, beta=FIXED_BETA, total_students=TOTAL_STUDENTS,
+                   exposure_mode="quadratic"):
+    """
+    Analytical Critical Capacity policy u_crit(c) enforcing single-case stability
+    (alpha * u + comm_term(u) <= 1) under the active exposure mode:
+      - exposure_mode == "quadratic" (Eq. 3): alpha*u + beta*c*u^2 = 1, with
+        continuous limit min(N, 1/alpha) at beta*c <= 1e-12 (or N if alpha <= 0).
+      - exposure_mode == "linear": alpha*u + beta*c*N*u = 1 =>
+        u_crit(c) = clip(1 / (alpha + beta*c*N), 0, N) (or N if denom <= 1e-12).
+    """
+    if exposure_mode not in ("quadratic", "linear"):
+        raise ValueError(f"Unknown exposure_mode: {exposure_mode!r}")
+
+    def cc_policy(infected, risk, week, alpha=alpha, beta=beta, N=total_students,
+                  exposure_mode=exposure_mode):
+        if exposure_mode == "linear":
+            denom = alpha + beta * float(risk) * float(N)
+            u_star = (1.0 / denom) if denom > 1e-12 else float(N)
+            return float(np.clip(u_star, 0.0, float(N)))
+        bc = beta * float(risk)
+        if bc <= 1e-12:
+            u_star = (1.0 / alpha) if alpha > 1e-12 else float(N)
+        else:
+            disc = alpha ** 2 + 4.0 * bc
+            u_star = (-alpha + np.sqrt(disc)) / (2.0 * bc)
+        return float(np.clip(u_star, 0.0, float(N)))
+
+    return cc_policy
+
+
+def load_multi_checkpoints(regime, agent_tag, omega, results_dir=RESULTS_DIR):
+    """
+    Load all saved checkpoints run0.pth .. run{K-1}.pth from
+    results/{regime}/{agent_tag}/omega_{omega}/ reading hidden_dim & activation
+    from run{k}_meta.json.
+
+    Returns list of dicts: [{"run_idx", "train_seed", "meta", "policy_fn"}, ...].
+    """
+    import glob as _glob
+    ckpt_dir = os.path.join(results_dir, regime, agent_tag, f"omega_{omega}")
+    if not os.path.isdir(ckpt_dir):
+        return []
+
+    pth_files = sorted(
+        _glob.glob(os.path.join(ckpt_dir, "run*.pth")),
+        key=lambda p: int(os.path.basename(p).replace("run", "").replace(".pth", ""))
+    )
+    cap = sorted(set(
+        int(c) for c in np.round(np.linspace(0, TOTAL_STUDENTS, NUM_ACTION_LEVELS)).astype(int)
+    ))
+
+    loaded = []
+    for pth in pth_files:
+        run_idx = int(os.path.basename(pth).replace("run", "").replace(".pth", ""))
+        meta_path = os.path.join(ckpt_dir, f"run{run_idx}_meta.json")
+        meta = {}
+        if os.path.exists(meta_path):
+            with open(meta_path, "r") as f:
+                meta = json.load(f)
+        hidden_dim = int(meta.get("hidden_dim", 64))
+        state_dim = int(meta.get("state_dim", 2))
+        num_actions = int(meta.get("num_action_levels", NUM_ACTION_LEVELS))
+        obs_mode = str(meta.get("obs_mode", "current"))
+        cap_ckpt = sorted(set(
+            int(c) for c in np.round(np.linspace(0, TOTAL_STUDENTS, num_actions)).astype(int)
+        ))
+        agent_type = meta.get("agent_type")
+        if agent_type is None:
+            if agent_tag.startswith("ppo_continuous"):
+                agent_type = "ppo_continuous_beta"
+            elif agent_tag.startswith("ppo_discrete") or agent_tag.startswith("ppo_cat"):
+                agent_type = "ppo_discrete"
+            else:
+                agent_type = "dqn"
+
+        default_act = "tanh" if agent_type.startswith("ppo") else "relu"
+        activation = meta.get("activation", default_act)
+        train_seed = int(meta.get("train_seed", run_idx))
+        s_buf = torch.zeros(1, state_dim)
+
+        def _fill_state(buf, infected, risk, week, extra=None, sdim=state_dim, omode=obs_mode):
+            buf[0, 0] = float(infected) / TOTAL_STUDENTS
+            buf[0, 1] = float(risk)
+            if sdim >= 3:
+                if extra is not None:
+                    buf[0, 2] = float(extra)
+                elif omode == "time":
+                    buf[0, 2] = max(0.0, float(MAX_WEEKS - int(week)) / float(MAX_WEEKS))
+                else:
+                    buf[0, 2] = float(risk)
+
+        if agent_type == "ppo_discrete":
+            ac = ActorCriticDiscrete(
+                state_dim=state_dim, action_dim=len(cap_ckpt),
+                hidden_dim=hidden_dim, activation=activation
+            )
+            ac.load_state_dict(torch.load(pth, map_location=device, weights_only=True))
+            ac.eval()
+
+            def policy_fn(infected, risk, week, extra=None, ac=ac, s_buf=s_buf, cap=cap_ckpt, fill=_fill_state):
+                fill(s_buf, infected, risk, week, extra)
+                with torch.no_grad():
+                    return float(cap[int(torch.argmax(ac.actor(s_buf)).item())])
+        elif agent_type == "ppo_continuous_clipped_normal":
+            ac = ActorCriticContinuousClippedNormal(
+                state_dim=state_dim, action_dim=1,
+                hidden_dim=hidden_dim, activation=activation
+            )
+            ac.load_state_dict(torch.load(pth, map_location=device, weights_only=True))
+            ac.eval()
+
+            def policy_fn(infected, risk, week, extra=None, ac=ac, s_buf=s_buf, fill=_fill_state):
+                fill(s_buf, infected, risk, week, extra)
+                with torch.no_grad():
+                    mu = float(ac.get_mean_action(s_buf).item())
+                return mu * TOTAL_STUDENTS
+        elif agent_type == "ppo_continuous_beta":
+            ac = ActorCriticContinuousBeta(
+                state_dim=state_dim, action_dim=1,
+                hidden_dim=hidden_dim, activation=activation
+            )
+            ac.load_state_dict(torch.load(pth, map_location=device, weights_only=True))
+            ac.eval()
+
+            def policy_fn(infected, risk, week, extra=None, ac=ac, s_buf=s_buf, fill=_fill_state):
+                fill(s_buf, infected, risk, week, extra)
+                with torch.no_grad():
+                    mu = float(ac.get_mean_action(s_buf).item())
+                return mu * TOTAL_STUDENTS
+        else:
+            net = QNetwork(
+                input_dim=state_dim, output_dim=len(cap_ckpt),
+                hidden_dim=hidden_dim, activation=activation
+            )
+            net.load_state_dict(torch.load(pth, map_location=device, weights_only=True))
+            net.eval()
+
+            def policy_fn(infected, risk, week, extra=None, net=net, s_buf=s_buf, cap=cap_ckpt, fill=_fill_state):
+                fill(s_buf, infected, risk, week, extra)
+                with torch.no_grad():
+                    return float(cap[int(net(s_buf).argmax().item())])
+
+        loaded.append({
+            "run_idx": run_idx,
+            "train_seed": train_seed,
+            "agent_type": agent_type,
+            "obs_mode": obs_mode,
+            "state_dim": state_dim,
+            "num_action_levels": num_actions,
+            "meta": meta,
+            "policy_fn": policy_fn,
+        })
+    return loaded
+
+
+def load_agent_policy(agent_name, omega, eval_risk_type, alpha=FIXED_ALPHA, beta=FIXED_BETA):
     """
     Load a saved agent artifact (from the eval-risk-type-specific dir) and
     return a unified policy callable:
@@ -241,34 +455,13 @@ def load_agent_policy(agent_name, omega, eval_risk_type):
     info = ARTIFACTS[agent_name]
     agent_type = info["type"]
 
-    # ---- Myopic: greedy one-step lookahead ----
+    # ---- Myopic: greedy one-step lookahead (aligned with ClassroomGymEnv cap) ----
     if agent_type == "myopic":
-        capacity_options = [0, 50, 100]
-
-        def myopic_policy(infected, risk, week, omega=omega):
-            best_cap, best_val = 0, -float("inf")
-            for cap in capacity_options:
-                pred = FIXED_ALPHA * infected * cap + FIXED_BETA * risk * cap ** 2
-                pred = min(pred, TOTAL_STUDENTS)
-                val = omega * cap - (1 - omega) * pred
-                if val > best_val:
-                    best_val, best_cap = val, cap
-            return float(best_cap)
-
-        return myopic_policy
+        return make_myopic_policy(omega, alpha=alpha, beta=beta)
 
     # ---- Critical Capacity: analytical DFE-enforcing threshold policy ----
-    # Sets u(t)=clip(u*(t),0,N) with u*(t) the positive root of R0=1, observing
-    # only c_risk(t). Independent of omega and of I(t); guarantees R0<1 every week.
     if agent_type == "critical_capacity":
-        def cc_policy(infected, risk, week,
-                      alpha=FIXED_ALPHA, beta=FIXED_BETA, N=TOTAL_STUDENTS):
-            if risk <= 1e-9:
-                return float(N)   # no community transmission -> full room is DFE
-            disc = alpha ** 2 + 4.0 * beta * risk
-            u_star = (-alpha + np.sqrt(disc)) / (2.0 * beta * risk)
-            return float(np.clip(u_star, 0.0, N))
-        return cc_policy
+        return make_cc_policy(alpha=alpha, beta=beta)
 
     # ---- Upper Bound: clairvoyant DP, built per (omega, seed) at eval time ----
     if agent_type == "upper_bound":
@@ -305,8 +498,8 @@ def load_agent_policy(agent_name, omega, eval_risk_type):
         s_buf = torch.zeros(1, 2)
 
         def dqn_policy(infected, risk, week, net=net, s_buf=s_buf, cap=cap):
-            s_buf[0, 0] = infected / TOTAL_STUDENTS
-            s_buf[0, 1] = risk
+            s_buf[0, 0] = float(infected) / TOTAL_STUDENTS
+            s_buf[0, 1] = float(risk)
             with torch.no_grad():
                 return float(cap[int(net(s_buf).argmax().item())])
 
@@ -370,27 +563,39 @@ def load_agent_policy(agent_name, omega, eval_risk_type):
 # 3. ENVIRONMENT FACTORY
 # ============================================================
 
-def make_eval_env(omega, seed, risk_type, perturbation_level=None):
-    """Build a continuous-action eval env for the given risk type.
+def make_eval_env(omega, seed, risk_type, perturbation_level=None,
+                  alpha=FIXED_ALPHA, beta=FIXED_BETA, use_continuous_actions=True,
+                  closure_mode="reset", carryover_rate=0.30,
+                  exposure_mode="quadratic", obs_mode="current",
+                  risk_sequence=None):
+    """Build an eval env for the given risk type and (alpha, beta) regime.
 
     perturbation_level: None or "none" -> deterministic eval; one of
     "low"/"moderate"/"high"/"severe" -> eval-perturbed mode, which injects
-    Gaussian sensing noise into the observed infection count (the true SIR
-    value is preserved in info["unperturbed_infected"])."""
+    pure observation Gaussian noise into obs[0] (true state and rewards remain
+    unperturbed, matching Eq. 9)."""
     perturbed = perturbation_level not in (None, "none")
     mode = "eval-perturbed" if perturbed else "eval"
     common = dict(
         mode=mode,
         use_discrete_state=False,
-        use_continuous_actions=True,
+        use_continuous_actions=use_continuous_actions,
         num_action_levels=NUM_ACTION_LEVELS,
         total_students=TOTAL_STUDENTS,
         max_weeks=MAX_WEEKS,
         omega=omega,
+        alpha=alpha,
+        beta=beta,
         seed=seed,
+        closure_mode=closure_mode,
+        carryover_rate=carryover_rate,
+        exposure_mode=exposure_mode,
+        obs_mode=obs_mode,
     )
     if perturbed:
         common["perturbation_level"] = perturbation_level
+    if risk_sequence is not None:
+        return ClassroomGymEnv(risk_sequence=risk_sequence, **common)
     if risk_type == 'data':
         return ClassroomGymEnv(community_risk_data_file=REAL_DATA_FILE, **common)
     else:  # sinusoidal
@@ -402,19 +607,31 @@ def make_eval_env(omega, seed, risk_type, perturbation_level=None):
 # ============================================================
 
 def rollout(policy_fn, omega, seed, risk_type, upper_bound_solver=None,
-            perturbation_level=None):
+            perturbation_level=None, alpha=FIXED_ALPHA, beta=FIXED_BETA,
+            closure_mode="reset", carryover_rate=0.30,
+            exposure_mode="quadratic", obs_mode="current",
+            risk_sequence=None, initial_infected=None, noise_seed=None):
     """
     Run one episode and return a metrics dict.
     All policies return a capacity in [0, TOTAL_STUDENTS].
 
-    Under perturbation, the agent observes a noisy infection count, but the
-    metrics dict records BOTH the observed series ("infected") and the true
-    SIR series ("infected_true"). Safety guarantees are measured on the true
-    series; clean (perturbation=none) eval has the two series identical.
+    Under perturbation, the agent observes a noisy infection count obs[0],
+    while the underlying transition and reward use the true unperturbed count
+    (Eq. 9). Both observed ("observed_infected") and true ("infected_true")
+    counts are recorded.
     """
-    env = make_eval_env(omega, seed, risk_type, perturbation_level=perturbation_level)
+    env = make_eval_env(
+        omega, seed, risk_type,
+        perturbation_level=perturbation_level,
+        alpha=alpha, beta=beta, use_continuous_actions=True,
+        closure_mode=closure_mode, carryover_rate=carryover_rate,
+        exposure_mode=exposure_mode, obs_mode=obs_mode,
+        risk_sequence=risk_sequence,
+    )
     env.omega = omega
-    raw_state, _ = env.reset(seed=seed)
+    raw_state, _ = env.reset(
+        seed=seed, initial_infected=initial_infected, noise_seed=noise_seed
+    )
 
     infected_list, infected_true_list = [], []
     allowed_list, risk_list, reward_list = [], [], []
@@ -428,6 +645,11 @@ def rollout(policy_fn, omega, seed, risk_type, upper_bound_solver=None,
 
         if upper_bound_solver is not None:
             capacity = float(upper_bound_solver.get_optimal_capacity(week, infected, risk))
+        elif len(raw_state) >= 3:
+            try:
+                capacity = float(policy_fn(infected, risk, week, float(raw_state[2])))
+            except TypeError:
+                capacity = float(policy_fn(infected, risk, week))
         else:
             capacity = float(policy_fn(infected, risk, week))
 
@@ -439,7 +661,7 @@ def rollout(policy_fn, omega, seed, risk_type, upper_bound_solver=None,
 
         weeks.append(week)
         infected_list.append(info["infected_students"])
-        # True (unperturbed) outbreak size for safety; equals observed when clean.
+        # True (unperturbed) outbreak size; equals info["infected_students"] under Eq. 9.
         infected_true_list.append(info.get("unperturbed_infected", info["infected_students"]))
         allowed_list.append(info["allowed_students"])
         risk_list.append(info["community_risk"])
@@ -447,13 +669,22 @@ def rollout(policy_fn, omega, seed, risk_type, upper_bound_solver=None,
 
         raw_state = next_raw
 
+    allowed_arr = np.asarray(allowed_list, dtype=float)
+    diffs = np.abs(np.diff(allowed_arr)) if allowed_arr.size > 1 else np.array([], dtype=float)
+    weekly_switches = int(np.sum(diffs > 0)) if diffs.size else 0
+    total_churn = float(np.sum(diffs)) if diffs.size else 0.0
+    pct_weeks_closed = 100.0 * float(np.mean(allowed_arr == 0)) if allowed_arr.size else 0.0
+
     return {
-        "total_reward":        sum(reward_list),
-        "peak_infected":       max(infected_list),
-        "cumulative_infected": sum(infected_list),
+        "total_reward":        float(sum(reward_list)),
+        "peak_infected":       int(max(infected_list)),
+        "cumulative_infected": int(sum(infected_list)),
         "mean_infected":       float(np.mean(infected_list)),
         "mean_attendance":     float(np.mean(allowed_list)),
         "attendance_fraction": float(np.mean(allowed_list)) / TOTAL_STUDENTS,
+        "weekly_switches":     weekly_switches,
+        "total_churn":         total_churn,
+        "pct_weeks_closed":    pct_weeks_closed,
         "weeks":               weeks,
         "infected":            infected_list,
         "infected_true":       infected_true_list,
@@ -479,18 +710,25 @@ UB_RISK_BINS     = 101
 
 def build_upper_bound_solver(omega, seed, risk_type,
                              n_infected_bins=UB_INFECTED_BINS,
-                             n_risk_bins=UB_RISK_BINS):
-    """Build and solve the DP upper bound for the given risk type / seed.
-
-    n_infected_bins, n_risk_bins control the (I, r) discretisation. Bumping
-    them yields a tighter ceiling at O(n_inf * n_risk * T) extra DP cells; the
-    inner capacity search is vectorised over candidates so the marginal cost
-    is small."""
-    env = make_eval_env(omega, seed, risk_type)
+                             n_risk_bins=UB_RISK_BINS,
+                             alpha=FIXED_ALPHA, beta=FIXED_BETA,
+                             gamma=GAMMA, use_continuous_actions=True,
+                             closure_mode="reset", carryover_rate=0.30,
+                             exposure_mode="quadratic", risk_sequence=None):
+    """Build and solve the DP upper bound for the given risk type / seed / regime."""
+    env = make_eval_env(
+        omega, seed, risk_type, alpha=alpha, beta=beta,
+        use_continuous_actions=use_continuous_actions,
+        closure_mode=closure_mode, carryover_rate=carryover_rate,
+        exposure_mode=exposure_mode, risk_sequence=risk_sequence,
+    )
     env.reset(seed=seed)
-    solver = UpperBoundSolver(env,
-                              n_infected_bins=n_infected_bins,
-                              n_risk_bins=n_risk_bins)
+    solver = UpperBoundSolver(
+        env,
+        n_infected_bins=n_infected_bins,
+        n_risk_bins=n_risk_bins,
+        gamma=gamma,
+    )
     solver.solve(verbose=False)
     return solver
 
@@ -1904,16 +2142,1218 @@ def run_eval_mode(risk_type):
     print(f"\nAll outputs saved to {output_dir}/")
 
 
+def run_pilot_eval(regime, risk_type, results_dir=RESULTS_DIR,
+                   agent_tags=("ddqn_replay", "ppo_discrete", "ppo_continuous"),
+                   omegas=None, alpha=None, beta=None, gamma=GAMMA):
+    """
+    Minimal multi-checkpoint pilot evaluation for Gate 5.
+
+    - Loads all saved checkpoints run0..run{K-1} from
+      results/{regime}/{agent_tag}/omega_{w}/ using run{k}_meta.json.
+    - Evaluates alongside Myopic, Critical Capacity, Upper Bound (Discrete),
+      and Upper Bound (Continuous) on EVAL_SEEDS_SINUSOIDAL (50 waves) or
+      REAL_DATA_FILE (single CSV trajectory).
+    - Separates training-seed variance from eval-wave variance:
+      * sinusoidal: average each checkpoint across the 50 waves first, then
+        report mean, SD, and bootstrap 95% CI across the K checkpoints
+        (and save raw per-(train_seed, eval_seed) rows).
+      * data: roll out all K checkpoints once on REAL_DATA_FILE and report
+        mean, SD, min, max across training seeds.
+    - Reports core operational metrics: abs_regret (vs discrete & continuous UB),
+      pct_of_ub, paired diff vs Myopic, weekly_switches, total_churn,
+      pct_weeks_closed, Spearman rho, and empirical operating bounds X*, Y*, F
+      at z=90% (including Critical Capacity).
+    """
+    if alpha is None or beta is None:
+        alpha, beta = get_regime_params(regime)
+    if omegas is None:
+        omegas = list(OMEGA_VALUES) if regime == "baseline" else list(EXTRA_REGIME_OMEGAS)
+
+    eval_seeds = list(EVAL_SEEDS_SINUSOIDAL) if risk_type == "sinusoidal" else list(EVAL_SEEDS_DATA[:1])
+    out_dir = os.path.join(results_dir, regime, f"eval_pilot_{risk_type}")
+    os.makedirs(out_dir, exist_ok=True)
+
+    print("=" * 88)
+    print(f"PILOT EVALUATION | regime={regime} (alpha={alpha}, beta={beta}) | "
+          f"risk_type={risk_type} ({len(eval_seeds)} wave(s)) | gamma={gamma}")
+    print("=" * 88)
+
+    raw_rows = []
+    summary_rows = []
+    rep_trajectories = {}   # (omega, agent) -> representative rollout dict for trajectory plot
+
+    for omega in omegas:
+        print(f"\n--- omega = {omega} ---")
+        # 1. Solve discrete & continuous Upper Bounds per eval wave
+        ub_disc_solvers = {
+            s: build_upper_bound_solver(
+                omega, s, risk_type, alpha=alpha, beta=beta, gamma=gamma,
+                use_continuous_actions=False
+            )
+            for s in eval_seeds
+        }
+        ub_cont_solvers = {
+            s: build_upper_bound_solver(
+                omega, s, risk_type, alpha=alpha, beta=beta, gamma=gamma,
+                use_continuous_actions=True
+            )
+            for s in eval_seeds
+        }
+
+        # Roll out deterministic baselines once per eval wave
+        baseline_rollouts = {}
+        for bname, fn, ub_map in [
+            ("Upper Bound (Discrete)", None, ub_disc_solvers),
+            ("Upper Bound (Continuous)", None, ub_cont_solvers),
+            ("Myopic", make_myopic_policy(omega, alpha=alpha, beta=beta), None),
+            ("Critical Capacity", make_cc_policy(alpha=alpha, beta=beta), None),
+        ]:
+            per_wave = {}
+            for s in eval_seeds:
+                per_wave[s] = rollout(
+                    policy_fn=fn, omega=omega, seed=s, risk_type=risk_type,
+                    upper_bound_solver=ub_map[s] if ub_map is not None else None,
+                    alpha=alpha, beta=beta,
+                )
+            baseline_rollouts[bname] = per_wave
+
+        ub_d_by_wave = {s: baseline_rollouts["Upper Bound (Discrete)"][s]["total_reward"] for s in eval_seeds}
+        ub_c_by_wave = {s: baseline_rollouts["Upper Bound (Continuous)"][s]["total_reward"] for s in eval_seeds}
+        myopic_by_wave = {s: baseline_rollouts["Myopic"][s]["total_reward"] for s in eval_seeds}
+
+        # Record baselines
+        for bname in ("Myopic", "Critical Capacity", "Upper Bound (Discrete)", "Upper Bound (Continuous)"):
+            per_wave = baseline_rollouts[bname]
+            rep_trajectories[(omega, bname)] = per_wave[eval_seeds[0]]
+            wave_rewards = [per_wave[s]["total_reward"] for s in eval_seeds]
+            reg_d = [ub_d_by_wave[s] - per_wave[s]["total_reward"] for s in eval_seeds]
+            reg_c = [ub_c_by_wave[s] - per_wave[s]["total_reward"] for s in eval_seeds]
+            diff_myopic = [per_wave[s]["total_reward"] - myopic_by_wave[s] for s in eval_seeds]
+
+            for s in eval_seeds:
+                m = per_wave[s]
+                raw_rows.append({
+                    "regime": regime, "omega": omega, "agent": bname,
+                    "run_idx": -1, "train_seed": -1, "eval_seed": s,
+                    "total_reward": m["total_reward"],
+                    "abs_regret_discrete": ub_d_by_wave[s] - m["total_reward"],
+                    "abs_regret_continuous": ub_c_by_wave[s] - m["total_reward"],
+                    "diff_vs_myopic": m["total_reward"] - myopic_by_wave[s],
+                    "mean_attendance": m["mean_attendance"],
+                    "mean_infected": m["mean_infected"],
+                    "peak_infected": m["peak_infected"],
+                    "cumulative_infected": m["cumulative_infected"],
+                    "weekly_switches": m["weekly_switches"],
+                    "total_churn": m["total_churn"],
+                    "pct_weeks_closed": m["pct_weeks_closed"],
+                })
+
+            infected_pool = [v for s in eval_seeds for v in per_wave[s]["infected_true"]]
+            allowed_pool = [v for s in eval_seeds for v in per_wave[s]["allowed"]]
+            safety = safety_from_trajectories(infected_pool, allowed_pool, omega, z=SAFETY_Z)
+
+            if bname == "Upper Bound (Discrete)":
+                mono = compute_monotonicity(
+                    lambda inf, r, sv=ub_disc_solvers[eval_seeds[0]]: float(sv.get_optimal_capacity(0, inf, r))
+                )
+            elif bname == "Upper Bound (Continuous)":
+                mono = compute_monotonicity(
+                    lambda inf, r, sv=ub_cont_solvers[eval_seeds[0]]: float(sv.get_optimal_capacity(0, inf, r))
+                )
+            elif bname == "Myopic":
+                mp = make_myopic_policy(omega, alpha=alpha, beta=beta)
+                mono = compute_monotonicity(lambda inf, r, p=mp: float(p(inf, r, 0)))
+            else:
+                cp = make_cc_policy(alpha=alpha, beta=beta)
+                mono = compute_monotonicity(lambda inf, r, p=cp: float(p(inf, r, 0)))
+
+            mean_r = float(np.mean(wave_rewards))
+            mean_ub_d = float(np.mean(list(ub_d_by_wave.values())))
+            mean_ub_c = float(np.mean(list(ub_c_by_wave.values())))
+            summary_rows.append({
+                "regime": regime, "omega": omega, "agent": bname,
+                "n_checkpoints": 1, "n_eval_waves": len(eval_seeds),
+                "mean_reward": round(mean_r, 4),
+                "std_reward_across_seeds": float("nan"),
+                "min_reward_across_seeds": round(mean_r, 4),
+                "max_reward_across_seeds": round(mean_r, 4),
+                "ci95_boot_lo": float("nan"), "ci95_boot_hi": float("nan"),
+                "std_across_waves": round(float(np.std(wave_rewards, ddof=1)), 4) if len(eval_seeds) > 1 else float("nan"),
+                "abs_regret_discrete": round(float(np.mean(reg_d)), 4),
+                "abs_regret_continuous": round(float(np.mean(reg_c)), 4),
+                "pct_of_ub_discrete": round(100.0 * mean_r / mean_ub_d, 2) if abs(mean_ub_d) > 1e-9 else float("nan"),
+                "pct_of_ub_continuous": round(100.0 * mean_r / mean_ub_c, 2) if abs(mean_ub_c) > 1e-9 else float("nan"),
+                "diff_vs_myopic": round(float(np.mean(diff_myopic)), 4),
+                "mean_attendance": round(float(np.mean([per_wave[s]["mean_attendance"] for s in eval_seeds])), 4),
+                "std_attendance_across_seeds": float("nan"),
+                "mean_infected": round(float(np.mean([per_wave[s]["mean_infected"] for s in eval_seeds])), 4),
+                "std_infected_across_seeds": float("nan"),
+                "mean_peak_infected": round(float(np.mean([per_wave[s]["peak_infected"] for s in eval_seeds])), 4),
+                "weekly_switches": round(float(np.mean([per_wave[s]["weekly_switches"] for s in eval_seeds])), 4),
+                "total_churn": round(float(np.mean([per_wave[s]["total_churn"] for s in eval_seeds])), 4),
+                "pct_weeks_closed": round(float(np.mean([per_wave[s]["pct_weeks_closed"] for s in eval_seeds])), 2),
+                "rho_infected": mono["rho_infected"],
+                "rho_risk": mono["rho_risk"],
+                "rho_mean": mono["rho_mean"],
+                "optimal_x": safety["optimal_x"],
+                "optimal_y": safety["optimal_y"],
+                "safety_F": safety["F_score"],
+            })
+
+        # 2. Evaluate all multi-checkpoint learned agents
+        for tag in agent_tags:
+            ckpts = load_multi_checkpoints(regime, tag, omega, results_dir=results_dir)
+            if not ckpts:
+                print(f"  SKIP {tag} (no checkpoints in {results_dir}/{regime}/{tag}/omega_{omega})")
+                continue
+
+            ckpt_means = []
+            ckpt_reg_d = []
+            ckpt_reg_c = []
+            ckpt_diff_myopic = []
+            ckpt_att = []
+            ckpt_inf = []
+            ckpt_peak_i = []
+            ckpt_switches = []
+            ckpt_churn = []
+            ckpt_closed = []
+            ckpt_rho_i, ckpt_rho_r, ckpt_rho_m = [], [], []
+            infected_pool, allowed_pool = [], []
+            ckpt_rep_rollouts = []
+
+            for ck in ckpts:
+                run_idx = ck["run_idx"]
+                t_seed = ck["train_seed"]
+                pfn = ck["policy_fn"]
+
+                w_rewards, w_reg_d, w_reg_c, w_dm = [], [], [], []
+                w_att, w_inf, w_pi, w_sw, w_ch, w_cl = [], [], [], [], [], []
+                first_wave_rollout = None
+                for s in eval_seeds:
+                    m = rollout(
+                        policy_fn=pfn, omega=omega, seed=s, risk_type=risk_type,
+                        alpha=alpha, beta=beta,
+                    )
+                    if first_wave_rollout is None:
+                        first_wave_rollout = m
+                    w_rewards.append(m["total_reward"])
+                    w_reg_d.append(ub_d_by_wave[s] - m["total_reward"])
+                    w_reg_c.append(ub_c_by_wave[s] - m["total_reward"])
+                    w_dm.append(m["total_reward"] - myopic_by_wave[s])
+                    w_att.append(m["mean_attendance"])
+                    w_inf.append(m["mean_infected"])
+                    w_pi.append(m["peak_infected"])
+                    w_sw.append(m["weekly_switches"])
+                    w_ch.append(m["total_churn"])
+                    w_cl.append(m["pct_weeks_closed"])
+                    infected_pool.extend(m["infected_true"])
+                    allowed_pool.extend(m["allowed"])
+
+                    raw_rows.append({
+                        "regime": regime, "omega": omega, "agent": tag,
+                        "run_idx": run_idx, "train_seed": t_seed, "eval_seed": s,
+                        "total_reward": m["total_reward"],
+                        "abs_regret_discrete": ub_d_by_wave[s] - m["total_reward"],
+                        "abs_regret_continuous": ub_c_by_wave[s] - m["total_reward"],
+                        "diff_vs_myopic": m["total_reward"] - myopic_by_wave[s],
+                        "mean_attendance": m["mean_attendance"],
+                        "mean_infected": m["mean_infected"],
+                        "peak_infected": m["peak_infected"],
+                        "cumulative_infected": m["cumulative_infected"],
+                        "weekly_switches": m["weekly_switches"],
+                        "total_churn": m["total_churn"],
+                        "pct_weeks_closed": m["pct_weeks_closed"],
+                    })
+
+                # Average across eval waves first for this checkpoint
+                ckpt_means.append(float(np.mean(w_rewards)))
+                ckpt_reg_d.append(float(np.mean(w_reg_d)))
+                ckpt_reg_c.append(float(np.mean(w_reg_c)))
+                ckpt_diff_myopic.append(float(np.mean(w_dm)))
+                ckpt_att.append(float(np.mean(w_att)))
+                ckpt_inf.append(float(np.mean(w_inf)))
+                ckpt_peak_i.append(float(np.mean(w_pi)))
+                ckpt_switches.append(float(np.mean(w_sw)))
+                ckpt_churn.append(float(np.mean(w_ch)))
+                ckpt_closed.append(float(np.mean(w_cl)))
+
+                mono = compute_monotonicity(lambda inf, r, p=pfn: float(p(inf, r, 0)))
+                ckpt_rho_i.append(mono["rho_infected"])
+                ckpt_rho_r.append(mono["rho_risk"])
+                ckpt_rho_m.append(mono["rho_mean"])
+                ckpt_rep_rollouts.append(first_wave_rollout)
+
+            # Pick checkpoint closest to median reward across seeds for representative trajectory plot
+            med_idx = int(np.argsort(ckpt_means)[len(ckpt_means) // 2])
+            rep_trajectories[(omega, tag)] = ckpt_rep_rollouts[med_idx]
+
+            mean_r = float(np.mean(ckpt_means))
+            std_r = float(np.std(ckpt_means, ddof=1)) if len(ckpt_means) > 1 else float("nan")
+            boot_lo, boot_hi = bootstrap_ci(ckpt_means)
+            mean_ub_d = float(np.mean(list(ub_d_by_wave.values())))
+            mean_ub_c = float(np.mean(list(ub_c_by_wave.values())))
+            safety = safety_from_trajectories(infected_pool, allowed_pool, omega, z=SAFETY_Z)
+
+            summary_rows.append({
+                "regime": regime, "omega": omega, "agent": tag,
+                "n_checkpoints": len(ckpts), "n_eval_waves": len(eval_seeds),
+                "mean_reward": round(mean_r, 4),
+                "std_reward_across_seeds": round(std_r, 4) if not np.isnan(std_r) else float("nan"),
+                "min_reward_across_seeds": round(float(np.min(ckpt_means)), 4),
+                "max_reward_across_seeds": round(float(np.max(ckpt_means)), 4),
+                "ci95_boot_lo": round(boot_lo, 4) if not np.isnan(boot_lo) else float("nan"),
+                "ci95_boot_hi": round(boot_hi, 4) if not np.isnan(boot_hi) else float("nan"),
+                "std_across_waves": float("nan"),
+                "abs_regret_discrete": round(float(np.mean(ckpt_reg_d)), 4),
+                "abs_regret_continuous": round(float(np.mean(ckpt_reg_c)), 4),
+                "pct_of_ub_discrete": round(100.0 * mean_r / mean_ub_d, 2) if abs(mean_ub_d) > 1e-9 else float("nan"),
+                "pct_of_ub_continuous": round(100.0 * mean_r / mean_ub_c, 2) if abs(mean_ub_c) > 1e-9 else float("nan"),
+                "diff_vs_myopic": round(float(np.mean(ckpt_diff_myopic)), 4),
+                "mean_attendance": round(float(np.mean(ckpt_att)), 4),
+                "std_attendance_across_seeds": round(float(np.std(ckpt_att, ddof=1)), 4) if len(ckpt_att) > 1 else float("nan"),
+                "mean_infected": round(float(np.mean(ckpt_inf)), 4),
+                "std_infected_across_seeds": round(float(np.std(ckpt_inf, ddof=1)), 4) if len(ckpt_inf) > 1 else float("nan"),
+                "mean_peak_infected": round(float(np.mean(ckpt_peak_i)), 4),
+                "weekly_switches": round(float(np.mean(ckpt_switches)), 4),
+                "total_churn": round(float(np.mean(ckpt_churn)), 4),
+                "pct_weeks_closed": round(float(np.mean(ckpt_closed)), 2),
+                "rho_infected": round(float(np.mean(ckpt_rho_i)), 4),
+                "rho_risk": round(float(np.mean(ckpt_rho_r)), 4),
+                "rho_mean": round(float(np.mean(ckpt_rho_m)), 4),
+                "optimal_x": safety["optimal_x"],
+                "optimal_y": safety["optimal_y"],
+                "safety_F": safety["F_score"],
+            })
+
+        # Print per-omega summary lines
+        om_rows = [r for r in summary_rows if r["omega"] == omega]
+        print(f"  {'Agent':<25} {'Reward (mean±SD)':>18} {'Regret_d':>9} {'%UB_d':>7} "
+              f"{'dMyopic':>8} {'Sw':>5} {'Closed%':>8} {'rho':>6} {'X*/Y*/F':>15}")
+        for r in om_rows:
+            sd_str = f"±{r['std_reward_across_seeds']:.2f}" if not np.isnan(r["std_reward_across_seeds"]) else ""
+            rew_str = f"{r['mean_reward']:.2f}{sd_str}"
+            xyf = f"{r['optimal_x']}/{r['optimal_y']}/{r['safety_F']:.1f}"
+            print(
+                f"  {r['agent']:<25} {rew_str:>18} {r['abs_regret_discrete']:>9.2f} "
+                f"{r['pct_of_ub_discrete']:>6.1f}% {r['diff_vs_myopic']:>+8.2f} "
+                f"{r['weekly_switches']:>5.1f} {r['pct_weeks_closed']:>7.1f}% "
+                f"{r['rho_mean']:>+6.2f} {xyf:>15}"
+            )
+
+    df_summary = pd.DataFrame(summary_rows)
+    df_raw = pd.DataFrame(raw_rows)
+    summary_path = os.path.join(out_dir, "summary_pilot.csv")
+    raw_path = os.path.join(out_dir, "raw_rollouts.csv")
+    df_summary.to_csv(summary_path, index=False)
+    df_raw.to_csv(raw_path, index=False)
+    print(f"\nSaved pilot summary : {summary_path}")
+    print(f"Saved raw rollouts  : {raw_path}")
+
+    plot_pilot_eval_figures(
+        df_summary=df_summary,
+        df_raw=df_raw,
+        rep_trajectories=rep_trajectories,
+        out_dir=out_dir,
+        regime=regime,
+        risk_type=risk_type,
+        alpha=alpha,
+        beta=beta,
+    )
+    return df_summary, df_raw
+
+
+PILOT_STYLES = {
+    "ddqn_replay":              {"color": "#1F77B4", "marker": "s", "ls": "-"},
+    "ppo_discrete":             {"color": "#984EA3", "marker": "^", "ls": "-"},
+    "ppo_continuous":           {"color": "#4DAF4A", "marker": "*", "ls": "-"},
+    "Myopic":                   {"color": "#E41A1C", "marker": "o", "ls": "--"},
+    "Critical Capacity":        {"color": "#FF7F00", "marker": "D", "ls": ":"},
+    "Upper Bound (Discrete)":   {"color": "#000000", "marker": "h", "ls": "-"},
+    "Upper Bound (Continuous)": {"color": "#666666", "marker": "^", "ls": "--"},
+}
+
+
+def _pilot_style(agent):
+    return PILOT_STYLES.get(agent, {"color": "#984EA3", "marker": "x", "ls": "-"})
+
+
+def plot_pilot_eval_figures(df_summary, df_raw, rep_trajectories, out_dir,
+                            regime, risk_type, alpha, beta):
+    """Generate publication-ready Gate 5 pilot evaluation figures under out_dir/figures/."""
+    fig_dir = os.path.join(out_dir, "figures")
+    os.makedirs(fig_dir, exist_ok=True)
+    if df_summary.empty:
+        return
+
+    omegas = sorted(df_summary["omega"].unique())
+    preferred = [
+        "Upper Bound (Continuous)", "Upper Bound (Discrete)",
+        "ddqn_replay", "ppo_discrete", "ppo_continuous",
+        "Myopic", "Critical Capacity",
+    ]
+    present = list(df_summary["agent"].unique())
+    agents = [a for a in preferred if a in present] + [a for a in present if a not in preferred]
+    non_ub_agents = [a for a in agents if not a.startswith("Upper Bound")]
+    title_suffix = f"{regime} (α={alpha}, β={beta}) — {risk_type}"
+
+    # 1. Reward vs omega (with bootstrap 95% CI across checkpoints for learned agents)
+    fig, ax = plt.subplots(figsize=(9.5, 5.5))
+    for ag in agents:
+        sub = df_summary[df_summary["agent"] == ag].sort_values("omega")
+        st = _pilot_style(ag)
+        xs = sub["omega"].to_numpy(dtype=float)
+        ys = sub["mean_reward"].to_numpy(dtype=float)
+        ax.plot(xs, ys, label=ag, color=st["color"], marker=st["marker"],
+                linestyle=st["ls"], linewidth=2.1, markersize=7)
+        if sub["n_checkpoints"].max() > 1:
+            lo = sub["ci95_boot_lo"].to_numpy(dtype=float)
+            hi = sub["ci95_boot_hi"].to_numpy(dtype=float)
+            if not np.all(np.isnan(lo)):
+                ax.fill_between(xs, lo, hi, color=st["color"], alpha=0.18)
+    ax.set_xlabel("ω (attendance weight)")
+    ax.set_ylabel("Mean Episode Reward")
+    ax.set_title(f"Evaluation Reward vs ω — {title_suffix}\n(shaded = bootstrap 95% CI across training seeds)")
+    ax.grid(True, linestyle="--", alpha=0.4)
+    ax.legend(loc="best", fontsize=9, frameon=True)
+    fig.tight_layout()
+    p1 = os.path.join(fig_dir, "fig1_reward_vs_omega.png")
+    fig.savefig(p1, dpi=220, bbox_inches="tight")
+    plt.close(fig)
+    print(f"Saved: {p1}")
+
+    # 2. Optimality gap (% of Discrete UB) & Absolute Regret (UB_disc - Agent)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 5.2))
+    for ag in non_ub_agents:
+        sub = df_summary[df_summary["agent"] == ag].sort_values("omega")
+        st = _pilot_style(ag)
+        xs = sub["omega"].to_numpy(dtype=float)
+        ax1.plot(xs, sub["pct_of_ub_discrete"], label=ag, color=st["color"],
+                 marker=st["marker"], linestyle=st["ls"], lw=2.0, ms=7)
+        ax2.plot(xs, sub["abs_regret_discrete"], label=ag, color=st["color"],
+                 marker=st["marker"], linestyle=st["ls"], lw=2.0, ms=7)
+    ax1.axhline(100.0, color="black", linestyle="--", lw=1.3, alpha=0.7, label="Discrete UB (100%)")
+    ax1.set_xlabel("ω")
+    ax1.set_ylabel("% of Discrete Upper Bound")
+    ax1.set_title("Optimality (% of Discrete UB)")
+    ax1.grid(True, linestyle="--", alpha=0.4)
+    ax1.legend(loc="best", fontsize=8.5, frameon=True)
+
+    ax2.axhline(0.0, color="black", linestyle="--", lw=1.3, alpha=0.7)
+    ax2.set_xlabel("ω")
+    ax2.set_ylabel("Absolute Regret (UB_disc − Agent)")
+    ax2.set_title("Absolute Regret vs Discrete UB (lower is better)")
+    ax2.grid(True, linestyle="--", alpha=0.4)
+    ax2.legend(loc="best", fontsize=8.5, frameon=True)
+
+    fig.suptitle(f"Optimality & Regret — {title_suffix}", fontweight="bold", fontsize=13)
+    fig.tight_layout(rect=[0, 0, 1, 0.95])
+    p2 = os.path.join(fig_dir, "fig2_optimality_and_regret.png")
+    fig.savefig(p2, dpi=220, bbox_inches="tight")
+    plt.close(fig)
+    print(f"Saved: {p2}")
+
+    # 3. Paired Difference vs Myopic (Agent - Myopic) with bootstrap CI across training seeds
+    fig, ax = plt.subplots(figsize=(9.5, 5.2))
+    learned_agents = [a for a in non_ub_agents if a not in ("Myopic", "Critical Capacity")]
+    plot_diff_agents = learned_agents + ([a for a in ("Upper Bound (Discrete)",) if a in agents])
+    for ag in plot_diff_agents:
+        xs, means, los, his = [], [], [], []
+        for om in omegas:
+            sub_raw = df_raw[(df_raw["agent"] == ag) & (df_raw["omega"] == om)]
+            if sub_raw.empty:
+                continue
+            # Average each checkpoint across eval waves first, then CI across checkpoints
+            per_ckpt = sub_raw.groupby("run_idx")["diff_vs_myopic"].mean().to_numpy(dtype=float)
+            xs.append(om)
+            means.append(float(np.mean(per_ckpt)))
+            if per_ckpt.size >= 2:
+                lo, hi = bootstrap_ci(per_ckpt)
+            else:
+                lo, hi = float("nan"), float("nan")
+            los.append(lo)
+            his.append(hi)
+        if not xs:
+            continue
+        st = _pilot_style(ag)
+        ax.plot(xs, means, label=ag, color=st["color"], marker=st["marker"],
+                linestyle=st["ls"], lw=2.1, ms=7)
+        if not np.all(np.isnan(los)):
+            ax.fill_between(xs, los, his, color=st["color"], alpha=0.2)
+    ax.axhline(0.0, color="#E41A1C", linestyle="--", lw=1.5, label="Myopic (0)")
+    ax.set_xlabel("ω")
+    ax.set_ylabel("Mean Reward Difference (Agent − Myopic)")
+    ax.set_title(f"Paired Gain Over Myopic — {title_suffix}\n(above 0 beats Myopic; shaded = 95% bootstrap CI across seeds)")
+    ax.grid(True, linestyle="--", alpha=0.4)
+    ax.legend(loc="best", fontsize=9, frameon=True)
+    fig.tight_layout()
+    p3 = os.path.join(fig_dir, "fig3_diff_vs_myopic.png")
+    fig.savefig(p3, dpi=220, bbox_inches="tight")
+    plt.close(fig)
+    print(f"Saved: {p3}")
+
+    # 4. Operational Metrics (2x2): Attendance, Peak Infected, Weekly Switches, % Weeks Closed
+    fig, axes = plt.subplots(2, 2, figsize=(13, 9))
+    panels = [
+        (axes[0, 0], "mean_attendance", "Mean Attendance (students/week)", "Mean Attendance"),
+        (axes[0, 1], "mean_peak_infected", "Mean Peak Infected (students)", "Peak Infections"),
+        (axes[1, 0], "weekly_switches", "Mean Weekly Capacity Switches", "Policy Volatility (Switches)"),
+        (axes[1, 1], "pct_weeks_closed", "% Weeks Closed (u = 0)", "Closure Rate (%)"),
+    ]
+    for ax, col_name, ylabel, title in panels:
+        for ag in agents:
+            sub = df_summary[df_summary["agent"] == ag].sort_values("omega")
+            st = _pilot_style(ag)
+            ax.plot(sub["omega"], sub[col_name], label=ag, color=st["color"],
+                    marker=st["marker"], linestyle=st["ls"], lw=1.9, ms=6.5)
+        ax.set_xlabel("ω")
+        ax.set_ylabel(ylabel)
+        ax.set_title(title)
+        ax.grid(True, linestyle="--", alpha=0.35)
+    axes[0, 0].legend(loc="best", fontsize=8, frameon=True)
+    fig.suptitle(f"Operational Metrics — {title_suffix}", fontweight="bold", fontsize=13)
+    fig.tight_layout(rect=[0, 0, 1, 0.96])
+    p4 = os.path.join(fig_dir, "fig4_operational_metrics.png")
+    fig.savefig(p4, dpi=220, bbox_inches="tight")
+    plt.close(fig)
+    print(f"Saved: {p4}")
+
+    # 5. Empirical Operating Bounds (X*, Y*, F_score at z=90%) & Monotonicity (Spearman rho)
+    fig, axes = plt.subplots(2, 2, figsize=(13, 9))
+    s_panels = [
+        (axes[0, 0], "optimal_x", f"X* Infection Ceiling (z={SAFETY_Z}%, lower safer)", "Infection Bound X*"),
+        (axes[0, 1], "optimal_y", f"Y* Attendance Floor (z={SAFETY_Z}%, higher better)", "Attendance Bound Y*"),
+        (axes[1, 0], "safety_F", f"F = ω·Y* − (1−ω)·X* (z={SAFETY_Z}%)", "Safety Envelope Score F"),
+        (axes[1, 1], "rho_mean", "Spearman ρ_mean (more negative = monotonic)", "Policy Monotonicity (Spearman ρ)"),
+    ]
+    for ax, col_name, ylabel, title in s_panels:
+        for ag in agents:
+            sub = df_summary[df_summary["agent"] == ag].sort_values("omega")
+            st = _pilot_style(ag)
+            ax.plot(sub["omega"], sub[col_name], label=ag, color=st["color"],
+                    marker=st["marker"], linestyle=st["ls"], lw=1.9, ms=6.5)
+        ax.set_xlabel("ω")
+        ax.set_ylabel(ylabel)
+        ax.set_title(title)
+        ax.grid(True, linestyle="--", alpha=0.35)
+    axes[1, 1].axhline(0.0, color="gray", linestyle="--", lw=1.0)
+    axes[0, 0].legend(loc="best", fontsize=8, frameon=True)
+    fig.suptitle(f"Empirical Safety Bounds & Monotonicity — {title_suffix}", fontweight="bold", fontsize=13)
+    fig.tight_layout(rect=[0, 0, 1, 0.96])
+    p5 = os.path.join(fig_dir, "fig5_safety_and_monotonicity.png")
+    fig.savefig(p5, dpi=220, bbox_inches="tight")
+    plt.close(fig)
+    print(f"Saved: {p5}")
+
+    # 6. Representative Week-by-Week Trajectories (especially informative for real COVID-19 CSV)
+    traj_agents = [
+        a for a in (
+            "Upper Bound (Discrete)", "Upper Bound (Continuous)",
+            "ddqn_replay", "ppo_discrete", "ppo_continuous",
+            "Myopic", "Critical Capacity",
+        )
+        if any((om, a) in rep_trajectories for om in omegas)
+    ]
+    if traj_agents and omegas:
+        ncols = min(3, len(omegas))
+        nrows = int(np.ceil(len(omegas) / ncols))
+        fig, axes = plt.subplots(nrows, ncols, figsize=(5.2 * ncols, 3.8 * nrows), squeeze=False)
+        flat = axes.ravel()
+        for k in range(len(omegas), len(flat)):
+            flat[k].set_visible(False)
+
+        for idx, om in enumerate(omegas):
+            ax = flat[idx]
+            ax_r = ax.twinx()
+            ref_t = None
+            for ag in traj_agents:
+                tr = rep_trajectories.get((om, ag))
+                if tr is None:
+                    continue
+                if ref_t is None:
+                    ref_t = tr
+                st = _pilot_style(ag)
+                wks = np.asarray(tr["weeks"], dtype=int) + 1
+                ax.plot(wks, tr["allowed"], label=f"{ag} (R={tr['total_reward']:.0f})",
+                        color=st["color"], marker=st["marker"], linestyle=st["ls"], lw=1.8, ms=4.5)
+            if ref_t is not None:
+                wks = np.asarray(ref_t["weeks"], dtype=int) + 1
+                # Plot risk wave on secondary axis (use initial risk -> step risks)
+                env_tmp = make_eval_env(om, EVAL_SEEDS_DATA[0] if risk_type == "data" else EVAL_SEEDS_SINUSOIDAL[0],
+                                        risk_type, alpha=alpha, beta=beta)
+                env_tmp.reset(seed=EVAL_SEEDS_DATA[0] if risk_type == "data" else EVAL_SEEDS_SINUSOIDAL[0])
+                r_wave = env_tmp.risk_pattern[:len(wks)]
+                ax_r.fill_between(wks, 0, r_wave, color="gray", alpha=0.14)
+                ax_r.plot(wks, r_wave, color="gray", linestyle=":", lw=1.2, alpha=0.8)
+                ax_r.set_ylim(0, 1.1)
+                if idx % ncols == ncols - 1 or idx == len(omegas) - 1:
+                    ax_r.set_ylabel("Community Risk", color="gray", fontsize=9)
+            ax.set_title(f"ω = {om}")
+            ax.set_xlabel("Week")
+            if idx % ncols == 0:
+                ax.set_ylabel("Admitted Students u(t)")
+            ax.set_ylim(-5, TOTAL_STUDENTS + 8)
+            ax.grid(True, linestyle="--", alpha=0.35)
+            ax.legend(loc="lower left", fontsize=7.5, frameon=True)
+
+        wave_lbl = f"Real COVID-19 ({REAL_DATA_FILE})" if risk_type == "data" else f"Representative Synthetic Wave (seed={EVAL_SEEDS_SINUSOIDAL[0]})"
+        fig.suptitle(f"Weekly Capacity Trajectories — {regime} | {wave_lbl}", fontweight="bold", fontsize=13)
+        fig.tight_layout(rect=[0, 0, 1, 0.95])
+        p6 = os.path.join(fig_dir, "fig6_weekly_trajectories.png")
+        fig.savefig(p6, dpi=220, bbox_inches="tight")
+        plt.close(fig)
+        print(f"Saved: {p6}")
+
+    # 7. Overall Attendance-Infection Trade-off Frontier (traced across omega)
+    if "mean_infected" in df_summary.columns and "mean_attendance" in df_summary.columns:
+        fig, ax = plt.subplots(figsize=(10.0, 6.8))
+        for ag in agents:
+            sub = df_summary[df_summary["agent"] == ag].sort_values("omega")
+            if sub.empty:
+                continue
+            st = _pilot_style(ag)
+            xs = sub["mean_attendance"].to_numpy(dtype=float)
+            ys = sub["mean_infected"].to_numpy(dtype=float)
+            ax.plot(xs, ys, label=ag, color=st["color"], marker=st["marker"],
+                    linestyle=st["ls"], lw=2.2, ms=8.5,
+                    markeredgecolor="white", markeredgewidth=0.7)
+            if ag in ("Upper Bound (Continuous)", "ppo_continuous", "ppo_discrete"):
+                for x_pt, y_pt, om_pt in zip(xs, ys, sub["omega"]):
+                    ax.annotate(f"{om_pt:.1f}", (x_pt, y_pt), textcoords="offset points",
+                                xytext=(4, 4), fontsize=7.5, color=st["color"], alpha=0.85)
+        ax.set_xlabel("Mean Allowed (students / week)")
+        ax.set_ylabel("Mean Infected (students / week)")
+        ax.set_title(f"Attendance–Infection Trade-off Frontier — {title_suffix}\n"
+                     "(lower-right = higher attendance & fewer infections; traced across ω)")
+        ax.set_xlim(-2, TOTAL_STUDENTS + 4)
+        ax.set_ylim(bottom=-1)
+        ax.grid(True, linestyle=":", alpha=0.45)
+        ax.legend(loc="center left", bbox_to_anchor=(1.02, 0.5), frameon=True, fontsize=9)
+        fig.tight_layout(rect=[0, 0, 0.84, 1])
+        p7 = os.path.join(fig_dir, "fig7_infected_vs_allowed_frontier.png")
+        fig.savefig(p7, dpi=220, bbox_inches="tight")
+        plt.close(fig)
+        print(f"Saved: {p7}")
+
+        # 8. Per-omega Attendance-Infection Trade-off subplots (with cross-seed error bars & iso-reward lines)
+        ncols = min(3, len(omegas))
+        nrows = int(np.ceil(len(omegas) / ncols))
+        fig, axes = plt.subplots(nrows, ncols, figsize=(4.9 * ncols, 4.3 * nrows), squeeze=False)
+        flat = axes.ravel()
+        for k in range(len(omegas), len(flat)):
+            flat[k].set_visible(False)
+
+        for idx, om in enumerate(omegas):
+            ax = flat[idx]
+            sub_om = df_summary[df_summary["omega"] == om]
+            if sub_om.empty:
+                continue
+
+            # Compute axis bounds with padding
+            xs_all = sub_om["mean_attendance"].to_numpy(dtype=float)
+            ys_all = sub_om["mean_infected"].to_numpy(dtype=float)
+            x_min = max(0.0, float(np.nanmin(xs_all)) - 8.0)
+            x_max = min(float(TOTAL_STUDENTS) + 4.0, float(np.nanmax(xs_all)) + 8.0)
+            y_min = max(0.0, float(np.nanmin(ys_all)) - 3.0)
+            y_max = float(np.nanmax(ys_all)) + max(4.0, 0.15 * float(np.nanmax(ys_all)))
+
+            # Plot faint iso-reward lines (slope = omega / (1 - omega)) through UB_c and Myopic
+            u_line = np.linspace(x_min, x_max, 50)
+            for ref_ag, ls_ref, col_ref in [
+                ("Upper Bound (Continuous)", "--", "#888888"),
+                ("Upper Bound (Discrete)", ":", "#333333"),
+            ]:
+                ref_row = sub_om[sub_om["agent"] == ref_ag]
+                if not ref_row.empty:
+                    u0 = float(ref_row["mean_attendance"].iloc[0])
+                    i0 = float(ref_row["mean_infected"].iloc[0])
+                    # omega*u - (1-omega)*I = const => I = i0 + (omega/(1-omega))*(u - u0)
+                    i_line = i0 + (om / (1.0 - om)) * (u_line - u0)
+                    ax.plot(u_line, i_line, linestyle=ls_ref, color=col_ref, lw=1.0, alpha=0.55)
+
+            for ag in agents:
+                row = sub_om[sub_om["agent"] == ag]
+                if row.empty:
+                    continue
+                r = row.iloc[0]
+                st = _pilot_style(ag)
+                x = float(r["mean_attendance"])
+                y = float(r["mean_infected"])
+                xerr = float(r["std_attendance_across_seeds"]) if pd.notna(r.get("std_attendance_across_seeds")) else None
+                yerr = float(r["std_infected_across_seeds"]) if pd.notna(r.get("std_infected_across_seeds")) else None
+                ax.errorbar(
+                    x, y, xerr=xerr, yerr=yerr,
+                    fmt=st["marker"], color=st["color"], markersize=8.5,
+                    markeredgecolor="white", markeredgewidth=0.7,
+                    elinewidth=1.4, capsize=3, label=ag if idx == 0 else None,
+                    zorder=5,
+                )
+
+            ax.set_title(f"ω = {om}")
+            ax.set_xlabel("Mean Allowed (students / week)")
+            if idx % ncols == 0:
+                ax.set_ylabel("Mean Infected (students / week)")
+            ax.set_xlim(x_min, x_max)
+            ax.set_ylim(max(-0.5, y_min), y_max)
+            ax.grid(True, linestyle=":", alpha=0.45)
+
+        handles, labels = flat[0].get_legend_handles_labels()
+        fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 1.02),
+                   ncol=min(4, len(labels)), frameon=True, fontsize=9)
+        fig.suptitle(f"Infected vs. Allowed Trade-off by ω — {title_suffix}\n"
+                     "(lower-right = better; dashed/dotted = iso-reward lines through UB_cont / UB_disc)",
+                     fontweight="bold", fontsize=12.5, y=1.08)
+        fig.tight_layout(rect=[0, 0, 1, 0.96])
+        p8 = os.path.join(fig_dir, "fig8_infected_vs_allowed_by_omega.png")
+        fig.savefig(p8, dpi=220, bbox_inches="tight")
+        plt.close(fig)
+        print(f"Saved: {p8}")
+
+
+def _rollout_with_noise_seed(policy_fn, omega, wave_seed, risk_type,
+                             perturbation_level="none", noise_seed=0,
+                             alpha=FIXED_ALPHA, beta=FIXED_BETA):
+    """
+    Run one episode on the exact wave_seed risk trace while decoupling the
+    observation-noise RNG from wave_seed (pure observation noise, Eq. 9).
+
+    In ClassroomGymEnv(mode="eval-perturbed"), both reset() and step() perturb
+    only obs[0] by Normal(0, PERTURBATION_PRESETS[level] * max(I, 5)) clipped
+    to [0, TOTAL_STUDENTS] using env.noise_rng (seeded by noise_seed), while
+    the underlying state self.current_infected and step reward remain strictly
+    unperturbed.
+    """
+    env = make_eval_env(
+        omega, wave_seed, risk_type,
+        perturbation_level=perturbation_level,
+        alpha=alpha, beta=beta, use_continuous_actions=True,
+    )
+    env.omega = omega
+    n_seed = noise_seed if perturbation_level not in (None, "none") else None
+    raw_state, _ = env.reset(seed=wave_seed, noise_seed=n_seed)
+
+    infected_true_list, allowed_list, true_reward_list = [], [], []
+    done = False
+    while not done:
+        infected_obs = float(raw_state[0])
+        risk = float(raw_state[1])
+        week = int(env.current_week)
+        capacity = float(np.clip(policy_fn(infected_obs, risk, week), 0.0, TOTAL_STUDENTS))
+        action = np.array([capacity / TOTAL_STUDENTS], dtype=np.float32)
+
+        next_raw, reward, terminated, truncated, info = env.step(action)
+        done = bool(terminated or truncated)
+
+        u_int = int(info["allowed_students"])
+        i_true = int(info.get("unperturbed_infected", info["infected_students"]))
+        r_true = float(omega * u_int - (1.0 - omega) * i_true)
+
+        allowed_list.append(u_int)
+        infected_true_list.append(i_true)
+        true_reward_list.append(r_true)
+        raw_state = next_raw
+
+    return {
+        "true_total_reward": float(sum(true_reward_list)),
+        "mean_attendance": float(np.mean(allowed_list)),
+        "mean_infected": float(np.mean(infected_true_list)),
+        "infected_true": infected_true_list,
+        "allowed": allowed_list,
+    }
+
+
+def run_pilot_noise_sweep(
+    regime,
+    risk_type,
+    results_dir=RESULTS_DIR,
+    agent_tags=("ddqn_replay", "ppo_discrete", "ppo_continuous"),
+    omegas=None,
+    alpha=None,
+    beta=None,
+    levels=SAFETY_PERTURBATION_LEVELS,
+    z=SAFETY_Z,
+    noise_reps_synth=3,
+    noise_reps_data=20,
+):
+    """
+    Multi-checkpoint sensing-noise robustness sweep across all K saved checkpoints
+    of active learned agents (explicitly excluding ddqn_online), plus Myopic and
+    Critical Capacity.
+
+    - Saves results/{regime}/noise_sweep/noise_perturbation_synthetic.csv (sinusoidal)
+      and/or results/{regime}/noise_sweep/noise_perturbation_data.csv (data).
+    - Uses true unperturbed infections info["unperturbed_infected"] and exact
+      unperturbed reward omega*u - (1 - omega)*true_next_infected.
+    - For sinusoidal: averages each checkpoint across all 50 waves x noise reps first,
+      then computes mean, SD, and 95% percentile bootstrap CI across the K checkpoints.
+    - For data: computes mean, SD, min, max across the K checkpoints (each averaged
+      over noise_reps_data fixed noise seeds when level != "none").
+    """
+    if alpha is None or beta is None:
+        alpha, beta = get_regime_params(regime)
+    if omegas is None:
+        omegas = list(OMEGA_VALUES) if regime == "baseline" else list(EXTRA_REGIME_OMEGAS)
+
+    # Explicitly exclude ddqn_online
+    active_tags = [t for t in agent_tags if t != "ddqn_online"]
+    eval_seeds = list(EVAL_SEEDS_SINUSOIDAL) if risk_type == "sinusoidal" else list(EVAL_SEEDS_DATA[:1])
+    n_reps_nonzero = int(noise_reps_synth) if risk_type == "sinusoidal" else int(noise_reps_data)
+    out_dir = os.path.join(results_dir, regime, "noise_sweep")
+    os.makedirs(out_dir, exist_ok=True)
+
+    noise_formula = "Normal(0, noise_scale * max(I, 5)), clipped to [0, TOTAL_STUDENTS]"
+    print("=" * 88)
+    print(f"NOISE SWEEP | regime={regime} (alpha={alpha}, beta={beta}) | mode={risk_type} | "
+          f"waves={len(eval_seeds)} | reps_nonzero={n_reps_nonzero} | levels={list(levels)}")
+    print("=" * 88)
+
+    rows = []
+    for omega in omegas:
+        print(f"  omega = {omega:.1f} ...")
+        policies_by_agent = [
+            ("Myopic", [{"run_idx": -1, "train_seed": -1,
+                         "policy_fn": make_myopic_policy(omega, alpha=alpha, beta=beta)}]),
+            ("Critical Capacity", [{"run_idx": -1, "train_seed": -1,
+                                    "policy_fn": make_cc_policy(alpha=alpha, beta=beta)}]),
+        ]
+        for tag in active_tags:
+            ckpts = load_multi_checkpoints(regime, tag, omega, results_dir=results_dir)
+            if ckpts:
+                policies_by_agent.append((tag, ckpts))
+
+        for level in levels:
+            noise_scale = float(ClassroomGymEnv.PERTURBATION_PRESETS.get(level, 0.0))
+            reps = 1 if level == "none" else n_reps_nonzero
+
+            for ag_name, ckpts in policies_by_agent:
+                ckpt_rewards, ckpt_inf, ckpt_att = [], [], []
+                ckpt_x, ckpt_y, ckpt_f = [], [], []
+                pooled_I, pooled_U = [], []
+
+                for ck in ckpts:
+                    pfn = ck["policy_fn"]
+                    c_rew, c_inf, c_att = [], [], []
+                    c_I, c_U = [], []
+                    for w_idx, w_seed in enumerate(eval_seeds):
+                        for rep_i in range(reps):
+                            n_seed = 70000 + w_idx * 100 + rep_i
+                            m = _rollout_with_noise_seed(
+                                policy_fn=pfn,
+                                omega=omega,
+                                wave_seed=w_seed,
+                                risk_type=risk_type,
+                                perturbation_level=level,
+                                noise_seed=n_seed,
+                                alpha=alpha,
+                                beta=beta,
+                            )
+                            c_rew.append(m["true_total_reward"])
+                            c_inf.append(m["mean_infected"])
+                            c_att.append(m["mean_attendance"])
+                            c_I.extend(m["infected_true"])
+                            c_U.extend(m["allowed"])
+
+                    ckpt_rewards.append(float(np.mean(c_rew)))
+                    ckpt_inf.append(float(np.mean(c_inf)))
+                    ckpt_att.append(float(np.mean(c_att)))
+                    pooled_I.extend(c_I)
+                    pooled_U.extend(c_U)
+
+                    x_k, y_k = optimal_threshold_search(c_I, c_U, z)
+                    f_k = float(omega * y_k - (1.0 - omega) * x_k)
+                    ckpt_x.append(float(x_k))
+                    ckpt_y.append(float(y_k))
+                    ckpt_f.append(f_k)
+
+                x_pool, y_pool = optimal_threshold_search(pooled_I, pooled_U, z)
+                f_pool = float(omega * y_pool - (1.0 - omega) * x_pool)
+
+                n_ck = len(ckpts)
+                mean_r = float(np.mean(ckpt_rewards))
+                sd_r = float(np.std(ckpt_rewards, ddof=1)) if n_ck > 1 else float("nan")
+                mean_f = float(np.mean(ckpt_f))
+                sd_f = float(np.std(ckpt_f, ddof=1)) if n_ck > 1 else float("nan")
+
+                rec = {
+                    "regime": regime,
+                    "eval_mode": risk_type,
+                    "omega": omega,
+                    "agent": ag_name,
+                    "n_checkpoints": n_ck,
+                    "n_eval_waves": len(eval_seeds),
+                    "n_noise_reps": reps,
+                    "perturbation_level": level,
+                    "noise_scale": noise_scale,
+                    "noise_formula": noise_formula,
+                    "z": int(z),
+                    "mean_reward": round(mean_r, 4),
+                    "sd_reward": round(sd_r, 4) if not np.isnan(sd_r) else float("nan"),
+                    "mean_infected": round(float(np.mean(ckpt_inf)), 4),
+                    "mean_attendance": round(float(np.mean(ckpt_att)), 4),
+                    "X_star": int(x_pool),
+                    "Y_star": int(y_pool),
+                    "F_90": round(f_pool, 4),
+                    "mean_F_90_across_seeds": round(mean_f, 4),
+                    "sd_F_90_across_seeds": round(sd_f, 4) if not np.isnan(sd_f) else float("nan"),
+                }
+                if risk_type == "sinusoidal":
+                    lo_r, hi_r = bootstrap_ci(ckpt_rewards)
+                    lo_f, hi_f = bootstrap_ci(ckpt_f)
+                    rec["ci_low"] = round(lo_r, 4) if not np.isnan(lo_r) else float("nan")
+                    rec["ci_high"] = round(hi_r, 4) if not np.isnan(hi_r) else float("nan")
+                    rec["ci_low_F_90"] = round(lo_f, 4) if not np.isnan(lo_f) else float("nan")
+                    rec["ci_high_F_90"] = round(hi_f, 4) if not np.isnan(hi_f) else float("nan")
+                else:
+                    rec["min_reward"] = round(float(np.min(ckpt_rewards)), 4)
+                    rec["max_reward"] = round(float(np.max(ckpt_rewards)), 4)
+                    rec["min_F_90"] = round(float(np.min(ckpt_f)), 4)
+                    rec["max_F_90"] = round(float(np.max(ckpt_f)), 4)
+                rows.append(rec)
+
+    fname = "noise_perturbation_synthetic.csv" if risk_type == "sinusoidal" else "noise_perturbation_data.csv"
+    out_path = os.path.join(out_dir, fname)
+    df_out = pd.DataFrame(rows)
+    df_out.to_csv(out_path, index=False)
+    print(f"Saved noise sweep CSV: {out_path}")
+    return df_out
+
+
+def export_real_trajectories_all_seeds(
+    regime,
+    results_dir=RESULTS_DIR,
+    agent_tags=("ddqn_replay", "ppo_discrete", "ppo_continuous"),
+    omegas=None,
+    alpha=None,
+    beta=None,
+    gamma=GAMMA,
+):
+    """
+    Export week-by-week real COVID-19 CSV trajectories across all K saved checkpoints
+    of active learned agents plus Myopic, Critical Capacity, Upper Bound (Discrete),
+    and Upper Bound (Continuous) to results/{regime}/real_trajectories_all_seeds.csv.
+
+    Records decision-time risk c_t (env.risk_pattern[week_0idx]), 1-indexed week
+    (1..MAX_WEEKS), allowed u_t, resulting next-week infections I_{t+1}, and reward.
+    """
+    if alpha is None or beta is None:
+        alpha, beta = get_regime_params(regime)
+    if omegas is None:
+        omegas = list(OMEGA_VALUES) if regime == "baseline" else list(EXTRA_REGIME_OMEGAS)
+
+    active_tags = [t for t in agent_tags if t != "ddqn_online"]
+    eval_seed = int(EVAL_SEEDS_DATA[0])
+    out_path = os.path.join(results_dir, regime, "real_trajectories_all_seeds.csv")
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+
+    # Extract decision-time risk pattern from CSV once
+    env_ref = make_eval_env(omegas[0], eval_seed, "data", alpha=alpha, beta=beta)
+    env_ref.reset(seed=eval_seed)
+    decision_risks = [float(env_ref.risk_pattern[t]) for t in range(env_ref.max_weeks)]
+
+    rows = []
+    for omega in omegas:
+        ub_disc = build_upper_bound_solver(
+            omega, eval_seed, "data", alpha=alpha, beta=beta, gamma=gamma, use_continuous_actions=False
+        )
+        ub_cont = build_upper_bound_solver(
+            omega, eval_seed, "data", alpha=alpha, beta=beta, gamma=gamma, use_continuous_actions=True
+        )
+
+        # Deterministic baselines
+        for bname, fn, sv in [
+            ("Myopic", make_myopic_policy(omega, alpha=alpha, beta=beta), None),
+            ("Critical Capacity", make_cc_policy(alpha=alpha, beta=beta), None),
+            ("Upper Bound (Discrete)", None, ub_disc),
+            ("Upper Bound (Continuous)", None, ub_cont),
+        ]:
+            m = rollout(
+                policy_fn=fn, omega=omega, seed=eval_seed, risk_type="data",
+                upper_bound_solver=sv, alpha=alpha, beta=beta,
+            )
+            for wk0, u_val, inf_val, rew_val in zip(m["weeks"], m["allowed"], m["infected_true"], m["rewards"]):
+                rows.append({
+                    "regime": regime,
+                    "omega": omega,
+                    "agent": bname,
+                    "run_idx": -1,
+                    "train_seed": -1,
+                    "week": int(wk0) + 1,
+                    "risk": decision_risks[int(wk0)],
+                    "allowed": int(u_val),
+                    "infected": int(inf_val),
+                    "reward": round(float(rew_val), 6),
+                })
+
+        # All K checkpoints per active learned agent
+        for tag in active_tags:
+            ckpts = load_multi_checkpoints(regime, tag, omega, results_dir=results_dir)
+            for ck in ckpts:
+                m = rollout(
+                    policy_fn=ck["policy_fn"], omega=omega, seed=eval_seed, risk_type="data",
+                    alpha=alpha, beta=beta,
+                )
+                for wk0, u_val, inf_val, rew_val in zip(m["weeks"], m["allowed"], m["infected_true"], m["rewards"]):
+                    rows.append({
+                        "regime": regime,
+                        "omega": omega,
+                        "agent": tag,
+                        "run_idx": int(ck["run_idx"]),
+                        "train_seed": int(ck["train_seed"]),
+                        "week": int(wk0) + 1,
+                        "risk": decision_risks[int(wk0)],
+                        "allowed": int(u_val),
+                        "infected": int(inf_val),
+                        "reward": round(float(rew_val), 6),
+                    })
+
+    df = pd.DataFrame(rows)
+    df.to_csv(out_path, index=False)
+    print(f"Saved real trajectories (all seeds): {out_path} ({len(df)} rows)")
+    return df
+
+
+def export_operating_bounds_table3(
+    regime,
+    risk_type,
+    results_dir=RESULTS_DIR,
+    agent_tags=("ddqn_replay", "ppo_discrete", "ppo_continuous"),
+    omegas=None,
+    alpha=None,
+    beta=None,
+    gamma=GAMMA,
+    z_levels=(90, 100),
+):
+    """
+    Export clean Table 3 empirical quantile operating bounds for z = 90% and z = 100%
+    (worst-week Appendix rows) to:
+        results/{regime}/eval_pilot_{risk_type}/operating_bounds_table3.csv
+
+    Includes Critical Capacity, excludes ddqn_online, and omits legacy Yes/No
+    safety_I / safety_A columns.
+    """
+    if alpha is None or beta is None:
+        alpha, beta = get_regime_params(regime)
+    if omegas is None:
+        omegas = list(OMEGA_VALUES) if regime == "baseline" else list(EXTRA_REGIME_OMEGAS)
+
+    active_tags = [t for t in agent_tags if t != "ddqn_online"]
+    eval_seeds = list(EVAL_SEEDS_SINUSOIDAL) if risk_type == "sinusoidal" else list(EVAL_SEEDS_DATA[:1])
+    out_dir = os.path.join(results_dir, regime, f"eval_pilot_{risk_type}")
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(out_dir, "operating_bounds_table3.csv")
+
+    rows = []
+    for omega in omegas:
+        ub_disc_solvers = {
+            s: build_upper_bound_solver(
+                omega, s, risk_type, alpha=alpha, beta=beta, gamma=gamma, use_continuous_actions=False
+            )
+            for s in eval_seeds
+        }
+        ub_cont_solvers = {
+            s: build_upper_bound_solver(
+                omega, s, risk_type, alpha=alpha, beta=beta, gamma=gamma, use_continuous_actions=True
+            )
+            for s in eval_seeds
+        }
+
+        # Baselines (including Critical Capacity)
+        for bname, fn, sv_map in [
+            ("Myopic", make_myopic_policy(omega, alpha=alpha, beta=beta), None),
+            ("Critical Capacity", make_cc_policy(alpha=alpha, beta=beta), None),
+            ("Upper Bound (Discrete)", None, ub_disc_solvers),
+            ("Upper Bound (Continuous)", None, ub_cont_solvers),
+        ]:
+            I_pool, U_pool = [], []
+            att_list, inf_list, cl_list = [], [], []
+            for s in eval_seeds:
+                m = rollout(
+                    policy_fn=fn, omega=omega, seed=s, risk_type=risk_type,
+                    upper_bound_solver=sv_map[s] if sv_map is not None else None,
+                    alpha=alpha, beta=beta,
+                )
+                I_pool.extend(m["infected_true"])
+                U_pool.extend(m["allowed"])
+                att_list.append(m["mean_attendance"])
+                inf_list.append(m["mean_infected"])
+                cl_list.append(m["pct_weeks_closed"])
+
+            for z_val in z_levels:
+                x_s, y_s = optimal_threshold_search(I_pool, U_pool, z_val)
+                f_z = float(omega * y_s - (1.0 - omega) * x_s)
+                rows.append({
+                    "regime": regime,
+                    "eval_mode": risk_type,
+                    "omega": omega,
+                    "agent": bname,
+                    "n_checkpoints": 1,
+                    "z": int(z_val),
+                    "optimal_x": int(x_s),
+                    "optimal_y": int(y_s),
+                    "mean_attendance": round(float(np.mean(att_list)), 4),
+                    "std_attendance_across_seeds": float("nan"),
+                    "mean_infected": round(float(np.mean(inf_list)), 4),
+                    "std_infected_across_seeds": float("nan"),
+                    "pct_weeks_closed": round(float(np.mean(cl_list)), 2),
+                    "F_z": round(f_z, 4),
+                })
+
+        # Active learned agents (K checkpoints)
+        for tag in active_tags:
+            ckpts = load_multi_checkpoints(regime, tag, omega, results_dir=results_dir)
+            if not ckpts:
+                continue
+            I_pool, U_pool = [], []
+            ckpt_att, ckpt_inf, ckpt_cl = [], [], []
+            for ck in ckpts:
+                w_att, w_inf, w_cl = [], [], []
+                for s in eval_seeds:
+                    m = rollout(
+                        policy_fn=ck["policy_fn"], omega=omega, seed=s, risk_type=risk_type,
+                        alpha=alpha, beta=beta,
+                    )
+                    I_pool.extend(m["infected_true"])
+                    U_pool.extend(m["allowed"])
+                    w_att.append(m["mean_attendance"])
+                    w_inf.append(m["mean_infected"])
+                    w_cl.append(m["pct_weeks_closed"])
+                ckpt_att.append(float(np.mean(w_att)))
+                ckpt_inf.append(float(np.mean(w_inf)))
+                ckpt_cl.append(float(np.mean(w_cl)))
+
+            n_ck = len(ckpts)
+            for z_val in z_levels:
+                x_s, y_s = optimal_threshold_search(I_pool, U_pool, z_val)
+                f_z = float(omega * y_s - (1.0 - omega) * x_s)
+                rows.append({
+                    "regime": regime,
+                    "eval_mode": risk_type,
+                    "omega": omega,
+                    "agent": tag,
+                    "n_checkpoints": n_ck,
+                    "z": int(z_val),
+                    "optimal_x": int(x_s),
+                    "optimal_y": int(y_s),
+                    "mean_attendance": round(float(np.mean(ckpt_att)), 4),
+                    "std_attendance_across_seeds": round(float(np.std(ckpt_att, ddof=1)), 4) if n_ck > 1 else float("nan"),
+                    "mean_infected": round(float(np.mean(ckpt_inf)), 4),
+                    "std_infected_across_seeds": round(float(np.std(ckpt_inf, ddof=1)), 4) if n_ck > 1 else float("nan"),
+                    "pct_weeks_closed": round(float(np.mean(ckpt_cl)), 2),
+                    "F_z": round(f_z, 4),
+                })
+
+    df = pd.DataFrame(rows)
+    df.to_csv(out_path, index=False)
+    print(f"Saved Table 3 operating bounds (z={list(z_levels)}): {out_path}")
+    return df
+
+
+def _resolve_pilot_agents(results_dir, regime, agents_arg):
+    preferred_order = ["ddqn_replay", "ppo_discrete", "ppo_continuous"]
+    if agents_arg.strip().lower() == "auto":
+        rdir = os.path.join(results_dir, regime)
+        found = []
+        if os.path.isdir(rdir):
+            dirs = [
+                d for d in sorted(os.listdir(rdir))
+                if os.path.isdir(os.path.join(rdir, d))
+                and d != "ddqn_online"
+                and not d.startswith(("figures", "eval_pilot", "policy_analysis", "noise_sweep"))
+            ]
+            found = [a for a in preferred_order if a in dirs] + [d for d in dirs if d not in preferred_order]
+        return found if found else preferred_order
+    return [a.strip() for a in agents_arg.split(",") if a.strip() and a.strip() != "ddqn_online"]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--eval-mode", choices=["sinusoidal", "data", "both"],
                         default="both")
+    parser.add_argument("--pilot", action="store_true",
+                        help="Run multi-checkpoint pilot evaluation reading from results/{regime}/.")
+    parser.add_argument("--noise-sweep", action="store_true",
+                        help="Run multi-checkpoint sensing-noise perturbation sweep across all K checkpoints.")
+    parser.add_argument("--export-real-trajectories", action="store_true",
+                        help="Export week-by-week real COVID-19 CSV trajectories across all K checkpoints.")
+    parser.add_argument("--export-operating-bounds", action="store_true",
+                        help="Export clean Table 3 empirical quantile operating bounds (z=90 and z=100).")
+    parser.add_argument("--regime", choices=list(REGIMES.keys()) + ["all"], default="baseline")
+    parser.add_argument("--alpha", type=float, default=None)
+    parser.add_argument("--beta", type=float, default=None)
+    parser.add_argument("--agents", type=str, default="auto",
+                        help="Comma-separated agent tags, or 'auto' for active agents under results/{regime}/.")
+    parser.add_argument("--omega", type=str, default=None,
+                        help="Optional comma-separated omega list.")
+    parser.add_argument("--noise-reps-synth", type=int, default=3,
+                        help="Fixed noise seeds per (checkpoint, wave, nonzero level) in sinusoidal noise sweep.")
+    parser.add_argument("--noise-reps-data", type=int, default=20,
+                        help="Fixed noise seeds per (checkpoint, nonzero level) in real-CSV noise sweep.")
+    parser.add_argument("--results-dir", type=str, default=RESULTS_DIR)
     args = parser.parse_args()
 
-    if args.eval_mode in ("sinusoidal", "both"):
-        run_eval_mode("sinusoidal")
-    if args.eval_mode in ("data", "both"):
-        run_eval_mode("data")
+    regime_list = ["baseline", "indoor_amplifying", "severe", "low_community"] if args.regime == "all" else [args.regime]
+    omegas = [float(x.strip()) for x in args.omega.split(",")] if args.omega else None
+    modes = ["sinusoidal", "data"] if args.eval_mode == "both" else [args.eval_mode]
+
+    ran_new_mode = False
+    if args.pilot:
+        ran_new_mode = True
+        for reg in regime_list:
+            agent_tags = _resolve_pilot_agents(args.results_dir, reg, args.agents)
+            for m in modes:
+                run_pilot_eval(
+                    regime=reg, risk_type=m,
+                    results_dir=args.results_dir, agent_tags=agent_tags,
+                    omegas=omegas, alpha=args.alpha, beta=args.beta,
+                )
+                export_operating_bounds_table3(
+                    regime=reg, risk_type=m,
+                    results_dir=args.results_dir, agent_tags=agent_tags,
+                    omegas=omegas, alpha=args.alpha, beta=args.beta,
+                )
+            if "data" in modes:
+                export_real_trajectories_all_seeds(
+                    regime=reg, results_dir=args.results_dir, agent_tags=agent_tags,
+                    omegas=omegas, alpha=args.alpha, beta=args.beta,
+                )
+
+    if args.noise_sweep:
+        ran_new_mode = True
+        for reg in regime_list:
+            agent_tags = _resolve_pilot_agents(args.results_dir, reg, args.agents)
+            for m in modes:
+                run_pilot_noise_sweep(
+                    regime=reg, risk_type=m,
+                    results_dir=args.results_dir, agent_tags=agent_tags,
+                    omegas=omegas, alpha=args.alpha, beta=args.beta,
+                    noise_reps_synth=args.noise_reps_synth,
+                    noise_reps_data=args.noise_reps_data,
+                )
+
+    if args.export_real_trajectories:
+        ran_new_mode = True
+        for reg in regime_list:
+            agent_tags = _resolve_pilot_agents(args.results_dir, reg, args.agents)
+            export_real_trajectories_all_seeds(
+                regime=reg, results_dir=args.results_dir, agent_tags=agent_tags,
+                omegas=omegas, alpha=args.alpha, beta=args.beta,
+            )
+
+    if args.export_operating_bounds:
+        ran_new_mode = True
+        for reg in regime_list:
+            agent_tags = _resolve_pilot_agents(args.results_dir, reg, args.agents)
+            for m in modes:
+                export_operating_bounds_table3(
+                    regime=reg, risk_type=m,
+                    results_dir=args.results_dir, agent_tags=agent_tags,
+                    omegas=omegas, alpha=args.alpha, beta=args.beta,
+                )
+
+    if not ran_new_mode:
+        if args.eval_mode in ("sinusoidal", "both"):
+            run_eval_mode("sinusoidal")
+        if args.eval_mode in ("data", "both"):
+            run_eval_mode("data")
 
     print("\nDone.")
 

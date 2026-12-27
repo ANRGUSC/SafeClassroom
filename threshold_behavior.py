@@ -1,280 +1,257 @@
 #!/usr/bin/env python3
 """
-threshold_behavior.py — Basic-reproduction-number (R0) threshold plots.
+threshold_behavior.py — Critical-capacity and unit-amplification threshold data
+for classroom occupancy control across all four transmission regimes.
 
-Reproduces Figure 1 of the IEEE Access paper. From the infection law
-(campus_gym_env), for a single index case (I = 1) the basic reproduction number
-at a CONSTANT community risk c is
+Matches the exact infection dynamics, cap, and rounding rule in
+campus_gym/envs/campus_gym_env.py (`estimate_infected_students`) and the
+analytical critical-capacity rule (`make_cc_policy`) in evaluate.py:
 
-    R0(u) = alpha * u + beta * c * u^2                                   (Eq. 2)
+    I_{t+1} = min(round(alpha * I_t * u_t + beta * c_t * u_t^2), u_t)
 
-R0 is a reproduction RATE (new infections per index case); the threshold R0 = 1
-separates the two equilibria:
+Critical capacity u_crit(c) (exact match to evaluate.py's Critical Capacity
+baseline, defined at the single-case reference I_t = 1 where
+alpha * u + beta * c * u^2 = 1):
+    u_crit(c) = clip((-alpha + sqrt(alpha^2 + 4*beta*c)) / (2*beta*c), 0, N)
+    (or clip(1 / alpha, 0, N) when beta * c <= 0).
 
-    * Disease-Free Equilibrium (DFE), R0 < 1  -> infection dies out
-    * Endemic Equilibrium      (EE),  R0 >= 1 -> infection persists
+Unit amplification index at fixed state (I_t, c) across u in [0, N]:
+    A(u; I_t, c) = min(alpha * I_t * u + beta * c * u^2, u) / I_t
+with threshold A = 1.0 separating the contraction ("below threshold", I_{t+1} < I_t)
+and expansion ("above threshold", I_{t+1} >= I_t) operating regions.
 
-Because R0 is monotone in u, the threshold occurs at a single critical capacity
-u* (R0(u*) = 1): u < u* is DFE, u >= u* is EE. The plane is shaded into these two
-regions (blue DFE / pink EE), with the R0 curve and the R0 = 1 line overlaid.
-Two panels contrast a lower community risk (c = 0.1) with a higher one (c = 0.3);
-higher risk steepens the curve and moves u* left, shrinking the DFE region.
-
-Parameters are the experiment values from config.py (alpha = 0.005, beta = 0.01),
-i.e. the same dynamics the RL agents were trained/evaluated on. (The published
-Figure 1 used beta = 0.001 for a compressed 0-4 range; with the true beta = 0.01
-R0 reaches ~30 at full occupancy and the DFE region is correspondingly smaller.)
-
-Outputs (model_threshold_figures/):
-    threshold_behavior_R0_medium.png   (community risk 0.1, panel (a))
-    threshold_behavior_R0_high.png     (community risk 0.3, panel (b))
+Outputs:
+    results/threshold_curves.npz
+        Contains u_crit(c) over c in [0, 1] for all 4 regimes, unit
+        amplification index arrays across u in [0, N] at (I_t = 20, c = 0.2),
+        15-week implied u_crit(t) on weekly_risk_sample_b.csv for all 4
+        regimes, the real 15-week community risk trace, and 4 representative
+        synthetic sinusoidal risk traces drawn from EVAL_SEEDS_SINUSOIDAL.
 
 Usage:
-    python threshold_behavior.py
+    python3 threshold_behavior.py
 """
+
+import argparse
+import json
 import os
 import numpy as np
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from matplotlib.patches import Patch
-from matplotlib.lines import Line2D
 
-from config import FIXED_ALPHA, FIXED_BETA, TOTAL_STUDENTS, MAX_WEEKS, REAL_DATA_FILE
-from campus_gym.envs import ClassroomGymEnv
+from campus_gym.envs.campus_gym_env import (
+    ClassroomGymEnv,
+    estimate_infected_students,
+)
+from config import (
+    EVAL_SEEDS_SINUSOIDAL,
+    MAX_WEEKS,
+    REAL_DATA_FILE,
+    REGIMES,
+    RESULTS_DIR,
+    TOTAL_STUDENTS,
+    get_regime_params,
+)
 
-OUTPUT_DIR = "model_threshold_figures"
-GRID = 600
-
-# ALPHA = FIXED_ALPHA          # transmission risk within the classroom (config: 0.005)
-# BETA  = FIXED_BETA           # community scaling coefficient         (config: 0.01)
-
-ALPHA = 0.005
-BETA  = 0.01
-# (filename label, community risk c) — matches the paper's panels (a) and (b)
-SCENARIOS = [
-    ("medium", 0.1),
-    ("high",   0.3),
-]
-
-DFE_COLOR = "#9ecae1"   # blue  — Disease-Free Equilibrium region
-EE_COLOR  = "#fcae91"   # pink  — Endemic Equilibrium region
-
-plt.rcParams.update({"font.size": 11})
+REGIME_ORDER = ["baseline", "indoor_amplifying", "severe", "low_community"]
+AMP_FIXED_I = 20
+AMP_FIXED_C = 0.2
+N_RISK_GRID = 401
+N_CAP_GRID = TOTAL_STUDENTS + 1  # integer grid 0..100
 
 
-def R0(u, c_risk, alpha=ALPHA, beta=BETA):
-    """Basic reproduction number for a single index case at constant risk (Eq. 2)."""
-    return alpha * u + beta * c_risk * (u ** 2)
+def critical_capacity(c_risk, alpha, beta, total_students=TOTAL_STUDENTS):
+    """
+    Analytical critical capacity u_crit(c) matching evaluate.py's make_cc_policy:
+    positive root of beta * c * u^2 + alpha * u - 1 = 0, clipped to [0, N].
+    When beta * c <= 1e-12, returns clip(1 / alpha, 0, N) (or N if alpha <= 0).
+    """
+    c_arr = np.asarray(c_risk, dtype=np.float64)
+    scalar = c_arr.ndim == 0
+    c_1d = np.atleast_1d(c_arr)
+
+    out = np.empty_like(c_1d, dtype=np.float64)
+    for idx, ci in enumerate(c_1d):
+        bc = beta * float(ci)
+        if bc <= 1e-12:
+            val = (1.0 / alpha) if alpha > 1e-12 else float(total_students)
+        else:
+            disc = alpha * alpha + 4.0 * bc
+            val = (-alpha + np.sqrt(disc)) / (2.0 * bc)
+        out[idx] = float(np.clip(val, 0.0, float(total_students)))
+
+    return float(out[0]) if scalar else out
 
 
-def critical_capacity(c_risk, alpha=ALPHA, beta=BETA):
-    """Critical capacity u* with R0 = 1: positive root of beta*c*u^2 + alpha*u - 1 = 0."""
-    bc = beta * c_risk
-    if bc <= 0:
-        return (1.0 / alpha) if alpha > 0 else np.inf
-    return (-alpha + np.sqrt(alpha ** 2 + 4.0 * bc)) / (2.0 * bc)
+def unit_amplification_index(u_grid, infected, c_risk, alpha, beta,
+                             total_students=TOTAL_STUDENTS):
+    """
+    Compute both the smooth capped amplification index and exact simulator-rounded
+    amplification index I_{t+1} / I_t at fixed (I_t, c) across u_grid in [0, N].
+
+    Threshold = 1.0 separates "below threshold" (I_{t+1} < I_t) from
+    "above threshold" (I_{t+1} >= I_t).
+    """
+    u_arr = np.asarray(u_grid, dtype=np.float64)
+    if infected <= 0:
+        raise ValueError("infected must be > 0 to define unit amplification index I_{t+1} / I_t.")
+
+    raw = alpha * float(infected) * u_arr + beta * float(c_risk) * (u_arr ** 2)
+    cap = np.minimum(u_arr, float(total_students))
+    smooth_next = np.clip(raw, 0.0, cap)
+    smooth_idx = smooth_next / float(infected)
+
+    exact_next = np.array(
+        [
+            estimate_infected_students(
+                current_infected=infected,
+                allowed_students=float(u_val),
+                community_risk=float(c_risk),
+                total_students=total_students,
+                alpha=alpha,
+                beta=beta,
+            )
+            for u_val in u_arr
+        ],
+        dtype=np.float64,
+    )
+    exact_idx = exact_next / float(infected)
+    return smooth_idx, exact_idx
 
 
-def plot_panel(label, c_risk):
-    u = np.linspace(0, TOTAL_STUDENTS, GRID)
-    r0 = R0(u, c_risk)
-    u_star = critical_capacity(c_risk)
-    ymax = max(r0.max() * 1.05, 1.2)
-
-    fig, ax = plt.subplots(figsize=(6.2, 4.6))
-
-    # --- DFE / EE regions: shade ONLY the area under the R0 curve (nothing above
-    # it), coloured by the equilibrium of that occupancy — DFE where R0<1 (u<u*),
-    # EE where R0>=1 (u>=u*). R0 is single-valued in u, so points above the curve
-    # are not attainable and are left unshaded. ---
-    ax.fill_between(u, 0, r0, where=(u <= u_star), color=DFE_COLOR, alpha=0.55,
-                    zorder=0, interpolate=True)
-    ax.fill_between(u, 0, r0, where=(u >= u_star), color=EE_COLOR, alpha=0.55,
-                    zorder=0, interpolate=True)
-
-    # --- R0 curve and the R0 = 1 threshold ---
-    ax.plot(u, r0, color="#08306b", linewidth=2.4, zorder=3)
-    ax.axhline(1.0, color="#1a9850", linestyle="--", linewidth=1.8, zorder=2)
-
-    ax.set_xlim(0, TOTAL_STUDENTS)
-    ax.set_ylim(0, ymax)
-    ax.set_xlabel("Allowed Population $u$")
-    ax.set_ylabel("$R_0$")
-    ax.set_title(f"Threshold Behavior of $R_0$\n"
-                 f"(Community Risk: {c_risk}, $\\alpha_m$ = {ALPHA:g}, $\\beta$ = {BETA:g})",
-                 fontsize=11)
-
-    legend_handles = [
-        Line2D([0], [0], color="#08306b", lw=2.4, label="$R_0$"),
-        Patch(facecolor=DFE_COLOR, alpha=0.55, label="DFE region ($R_0 < 1$)"),
-        Patch(facecolor=EE_COLOR,  alpha=0.55, label="EE region ($R_0 \\geq 1$)"),
-        Line2D([0], [0], color="#1a9850", lw=1.8, ls="--", label="$R_0 = 1$"),
-    ]
-    ax.legend(handles=legend_handles, loc="upper left", fontsize=8.5, framealpha=0.95)
-    ax.grid(True, linestyle=":", alpha=0.35, zorder=1)
-
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    path = os.path.join(OUTPUT_DIR, f"threshold_behavior_R0_{label}.png")
-    plt.tight_layout()
-    plt.savefig(path, dpi=300, bbox_inches="tight")
-    plt.close()
-    return path, u_star
-
-
-# ============================================================
-# Threshold behavior for a TIME-VARYING risk pattern
-# ============================================================
-
-def get_risk_pattern(risk_type, seed=101):
-    """Return the weekly community-risk sequence for the given pattern, taken from
-    the simulator (so it matches what the agents see)."""
-    kwargs = dict(mode="eval", use_discrete_state=False, use_continuous_actions=True,
-                  total_students=TOTAL_STUDENTS, max_weeks=MAX_WEEKS, omega=0.4, seed=seed)
+def load_risk_trace(risk_type, seed, alpha, beta):
+    """Extract the exact 15-week community risk trace from ClassroomGymEnv."""
+    common = dict(
+        total_students=TOTAL_STUDENTS,
+        max_weeks=MAX_WEEKS,
+        use_discrete_state=False,
+        use_continuous_actions=True,
+        omega=0.4,
+        alpha=alpha,
+        beta=beta,
+        seed=seed,
+        mode="eval",
+    )
     if risk_type == "data":
-        env = ClassroomGymEnv(community_risk_data_file=REAL_DATA_FILE, **kwargs)
+        env = ClassroomGymEnv(community_risk_data_file=REAL_DATA_FILE, **common)
     else:
-        env = ClassroomGymEnv(eval_risk_type="sinusoidal", **kwargs)
+        env = ClassroomGymEnv(eval_risk_type="sinusoidal", **common)
     env.reset(seed=seed)
-    return np.asarray(env.risk_pattern, dtype=float)[:MAX_WEEKS]
+    return np.asarray(env.risk_pattern[:MAX_WEEKS], dtype=np.float64)
 
 
-def plot_pattern(risk_type, seed=101):
-    """Threshold behavior over a time-varying risk pattern: the critical capacity
-    u*(t) (R0=1 boundary) tracks the risk each week, splitting the admissible
-    occupancy into a DFE region (u < u*) and an EE region (u >= u*)."""
-    c = get_risk_pattern(risk_type, seed)
-    weeks = np.arange(1, len(c) + 1)
-    u_star = np.clip([critical_capacity(ci) for ci in c], 0, TOTAL_STUDENTS)
-
-    fig, (ax0, ax1) = plt.subplots(
-        2, 1, figsize=(8.2, 6.4), sharex=True,
-        gridspec_kw={"height_ratios": [1, 2.2]})
-
-    # Top: the community-risk pattern
-    ax0.plot(weeks, c, color="#6a3d9a", marker="o", linewidth=2, markersize=4)
-    ax0.set_ylabel("Community\nrisk $c_{\\mathrm{risk}}$")
-    ax0.set_ylim(0, 1)
-    ax0.grid(True, linestyle=":", alpha=0.4)
-    risk_label = "Real COVID-19" if risk_type == "data" else "Sinusoidal"
-    ax0.set_title(f"Threshold Behavior over a {risk_label} Risk Pattern\n"
-                  f"($\\alpha_m$ = {ALPHA:g}, $\\beta$ = {BETA:g})", fontsize=11)
-
-    # Bottom: DFE / EE regions vs week, bounded by the critical capacity u*(t)
-    ax1.fill_between(weeks, 0, u_star, color=DFE_COLOR, alpha=0.6,
-                     step="mid", zorder=0)
-    ax1.fill_between(weeks, u_star, TOTAL_STUDENTS, color=EE_COLOR, alpha=0.6,
-                     step="mid", zorder=0)
-    ax1.step(weeks, u_star, where="mid", color="#08306b", linewidth=2.2,
-             zorder=3, label="critical capacity $u^*(t)$")
-    ax1.set_xlim(1, len(c))
-    ax1.set_ylim(0, TOTAL_STUDENTS)
-    ax1.set_xlabel("Week $t$")
-    ax1.set_ylabel("Allowed students $u$")
-    ax1.grid(True, linestyle=":", alpha=0.4)
-
-    legend_handles = [
-        Line2D([0], [0], color="#08306b", lw=2.2, label="critical capacity $u^*(t)$"),
-        Patch(facecolor=DFE_COLOR, alpha=0.6, label="DFE region ($u < u^*$, $R_0<1$)"),
-        Patch(facecolor=EE_COLOR,  alpha=0.6, label="EE region ($u \\geq u^*$, $R_0\\geq 1$)"),
-    ]
-    ax1.legend(handles=legend_handles, loc="upper right", fontsize=8.5, framealpha=0.95)
-
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    path = os.path.join(OUTPUT_DIR, f"threshold_behavior_pattern_{risk_type}.png")
-    plt.tight_layout()
-    plt.savefig(path, dpi=300, bbox_inches="tight")
-    plt.close()
-    return path, u_star
+def select_representative_synth_seeds():
+    """Choose 4 evenly spaced seeds from EVAL_SEEDS_SINUSOIDAL."""
+    n = len(EVAL_SEEDS_SINUSOIDAL)
+    indices = [0, n // 4, n // 2, (3 * n) // 4]
+    return [int(EVAL_SEEDS_SINUSOIDAL[i]) for i in indices]
 
 
-# Large, bold styling for print-quality combined figure.
-PAPER_RC = {
-    "font.size": 18, "font.weight": "bold",
-    "axes.titlesize": 21, "axes.titleweight": "bold",
-    "axes.labelsize": 20, "axes.labelweight": "bold",
-    "xtick.labelsize": 16, "ytick.labelsize": 16,
-    "legend.fontsize": 15, "lines.linewidth": 3.0,
-    "axes.linewidth": 1.6,
-}
+def build_threshold_dataset(output_path=None):
+    if output_path is None:
+        output_path = os.path.join(RESULTS_DIR, "threshold_curves.npz")
+    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
 
+    c_grid = np.linspace(0.0, 1.0, N_RISK_GRID, dtype=np.float64)
+    u_grid = np.linspace(0.0, float(TOTAL_STUDENTS), N_CAP_GRID, dtype=np.float64)
+    weeks = np.arange(1, MAX_WEEKS + 1, dtype=np.int64)
 
-def plot_patterns_combined(seed=101):
-    """Single side-by-side figure: sinusoidal (left) and real COVID-19 (right)
-    risk patterns, each with its weekly risk (top) and the DFE/EE safe-occupancy
-    boundary u*(t) (bottom)."""
-    patterns = [("sinusoidal", "Sinusoidal"), ("data", "Real COVID-19")]
+    base_alpha, base_beta = get_regime_params("baseline")
+    real_risk = load_risk_trace("data", int(EVAL_SEEDS_SINUSOIDAL[0]), base_alpha, base_beta)
+    synth_seeds = select_representative_synth_seeds()
+    synth_risks = np.stack(
+        [load_risk_trace("sinusoidal", s, base_alpha, base_beta) for s in synth_seeds],
+        axis=0,
+    )
 
-    with plt.rc_context(PAPER_RC):
-        fig, axes = plt.subplots(
-            2, 2, figsize=(16, 8.5), sharex="col",
-            gridspec_kw={"height_ratios": [1, 2.3]})
+    arrays = {
+        "c_grid": c_grid,
+        "u_grid": u_grid,
+        "weeks": weeks,
+        "real_risk": real_risk,
+        "synth_seeds": np.asarray(synth_seeds, dtype=np.int64),
+        "synth_risks": synth_risks,
+        "amp_fixed_I": np.int64(AMP_FIXED_I),
+        "amp_fixed_c": np.float64(AMP_FIXED_C),
+        "amp_threshold": np.float64(1.0),
+    }
 
-        for col, (risk_type, title) in enumerate(patterns):
-            c = get_risk_pattern(risk_type, seed)
-            weeks = np.arange(1, len(c) + 1)
-            u_star = np.clip([critical_capacity(ci) for ci in c], 0, TOTAL_STUDENTS)
-            ax_top, ax_bot = axes[0, col], axes[1, col]
+    regime_meta = {}
+    for reg in REGIME_ORDER:
+        alpha, beta = get_regime_params(reg)
+        u_crit_c = critical_capacity(c_grid, alpha, beta, TOTAL_STUDENTS)
+        u_crit_real = critical_capacity(real_risk, alpha, beta, TOTAL_STUDENTS)
+        amp_smooth, amp_exact = unit_amplification_index(
+            u_grid, AMP_FIXED_I, AMP_FIXED_C, alpha, beta, TOTAL_STUDENTS
+        )
 
-            # Top: community-risk pattern
-            ax_top.plot(weeks, c, color="#6a3d9a", marker="o", linewidth=3, markersize=7)
-            ax_top.set_ylim(0, 1.0)
-            ax_top.set_title(f"{title} Risk Pattern", pad=10)
-            ax_top.grid(True, linestyle=":", alpha=0.5)
-            ax_top.tick_params(width=1.6, length=5)
+        # Threshold crossing u where smooth amplification index hits 1.0 at (I=20, c=0.2)
+        above_mask = amp_smooth >= 1.0
+        u_amp_cross = float(u_grid[np.argmax(above_mask)]) if np.any(above_mask) else float("nan")
 
-            # Bottom: DFE / EE regions bounded by u*(t)
-            ax_bot.fill_between(weeks, 0, u_star, step="mid",
-                                color=DFE_COLOR, alpha=0.6, zorder=0)
-            ax_bot.fill_between(weeks, u_star, TOTAL_STUDENTS, step="mid",
-                                color=EE_COLOR, alpha=0.6, zorder=0)
-            ax_bot.step(weeks, u_star, where="mid", color="#08306b",
-                        linewidth=3.2, zorder=3)
-            ax_bot.set_xlim(1, len(c))
-            ax_bot.set_ylim(0, TOTAL_STUDENTS)
-            ax_bot.set_xlabel("Week $t$")
-            ax_bot.grid(True, linestyle=":", alpha=0.5)
-            ax_bot.tick_params(width=1.6, length=5)
+        arrays[f"u_crit_{reg}"] = u_crit_c
+        arrays[f"u_crit_real_{reg}"] = u_crit_real
+        arrays[f"amp_index_{reg}"] = amp_smooth
+        arrays[f"amp_index_exact_{reg}"] = amp_exact
 
-            if col == 0:
-                ax_top.set_ylabel("Community\nrisk $c_{\\mathrm{risk}}$")
-                ax_bot.set_ylabel("Allowed students $u$")
+        regime_meta[reg] = {
+            "alpha_tilde": float(REGIMES[reg]["alpha_tilde"]),
+            "beta_tilde": float(REGIMES[reg]["beta_tilde"]),
+            "alpha": float(alpha),
+            "beta": float(beta),
+            "u_crit_c0": float(u_crit_c[0]),
+            "u_crit_c02": float(critical_capacity(0.2, alpha, beta, TOTAL_STUDENTS)),
+            "u_crit_c05": float(critical_capacity(0.5, alpha, beta, TOTAL_STUDENTS)),
+            "u_crit_c1": float(u_crit_c[-1]),
+            "amp_threshold_u_at_I20_c02": u_amp_cross,
+        }
 
-        # Single legend (regions + boundary) on the right bottom panel
-        legend_handles = [
-            Line2D([0], [0], color="#08306b", lw=3.2, label="critical capacity $u^*(t)$"),
-            Patch(facecolor=DFE_COLOR, alpha=0.6, label="DFE region ($u<u^*$, $R_0<1$)"),
-            Patch(facecolor=EE_COLOR,  alpha=0.6, label="EE region ($u\\geq u^*$, $R_0\\geq 1$)"),
-        ]
-        axes[1, 1].legend(handles=legend_handles, loc="upper right",
-                          framealpha=0.95, borderpad=0.4)
+    meta = {
+        "regimes": REGIME_ORDER,
+        "regime_params": regime_meta,
+        "total_students": int(TOTAL_STUDENTS),
+        "max_weeks": int(MAX_WEEKS),
+        "real_data_file": REAL_DATA_FILE,
+        "synth_seeds": synth_seeds,
+        "u_crit_definition": (
+            "Single-case critical capacity matching evaluate.py make_cc_policy: "
+            "positive root of alpha * u + beta * c * u^2 = 1 clipped to [0, N] "
+            "(evaluated at I_t = 1 reference; independent of I_t)."
+        ),
+        "amp_index_definition": (
+            "Unit amplification index A(u; I_t, c) = min(alpha * I_t * u + beta * c * u^2, u) / I_t "
+            "evaluated at fixed I_t = 20, c = 0.2. Threshold A = 1.0 separates "
+            "'below threshold' (contraction, I_{t+1} < I_t) from 'above threshold' "
+            "(expansion, I_{t+1} >= I_t)."
+        ),
+        "amp_fixed_I": int(AMP_FIXED_I),
+        "amp_fixed_c": float(AMP_FIXED_C),
+        "amp_threshold": 1.0,
+    }
+    arrays["meta_json"] = np.array(json.dumps(meta, indent=2))
 
-        fig.suptitle("Threshold Behavior of the Safe-Occupancy Boundary "
-                     f"($\\alpha_m$ = {ALPHA:g}, $\\beta$ = {BETA:g})",
-                     fontsize=22, fontweight="bold", y=1.0)
-
-        os.makedirs(OUTPUT_DIR, exist_ok=True)
-        path = os.path.join(OUTPUT_DIR, "threshold_behavior_patterns.png")
-        plt.tight_layout(rect=[0, 0, 1, 0.97])
-        plt.savefig(path, dpi=300, bbox_inches="tight")
-        plt.close()
-    return path
+    np.savez_compressed(output_path, **arrays)
+    return output_path, meta
 
 
 def main():
-    print(f"Threshold behavior: R0(u) = alpha*u + beta*c*u^2  "
-          f"(alpha={ALPHA:g}, beta={BETA:g})\n")
-    print("-- constant-risk panels --")
-    for label, c_risk in SCENARIOS:
-        path, u_star = plot_panel(label, c_risk)
-        print(f"[{label:6s}] community risk c={c_risk}:  critical capacity u*={u_star:.1f}  "
-              f"(DFE for u<u*, EE for u>=u*)  ->  {path}")
+    parser = argparse.ArgumentParser(description="Generate threshold & risk trace dataset.")
+    parser.add_argument("--results-dir", type=str, default=RESULTS_DIR)
+    args = parser.parse_args()
 
-    print("\n-- combined time-varying risk patterns (side by side) --")
-    path = plot_patterns_combined()
-    print(f"  -> {path}")
-
-    print(f"\nDone. Figures in {OUTPUT_DIR}/")
+    out_path, meta = build_threshold_dataset(os.path.join(args.results_dir, "threshold_curves.npz"))
+    print(f"Saved threshold dataset: {out_path}")
+    print(f"Horizon: {meta['max_weeks']} weeks | Total students: {meta['total_students']}")
+    print(f"Real risk trace: {meta['real_data_file']} | Synthetic seeds: {meta['synth_seeds']}")
+    print("\nRegime critical-capacity summary (u_crit(c) clipped to [0, N]):")
+    print(f"  {'Regime':<18} {'(a~, b~)':<12} {'c=0.0':>7} {'c=0.2':>7} {'c=0.5':>7} {'c=1.0':>7} {'u(A=1)@I=20,c=0.2':>19}")
+    for reg in REGIME_ORDER:
+        rp = meta["regime_params"][reg]
+        ab = f"({rp['alpha_tilde']:g}, {rp['beta_tilde']:g})"
+        uc = rp["amp_threshold_u_at_I20_c02"]
+        uc_str = f"{uc:6.1f}" if not np.isnan(uc) else "  none"
+        print(
+            f"  {reg:<18} {ab:<12} {rp['u_crit_c0']:>7.1f} {rp['u_crit_c02']:>7.1f} "
+            f"{rp['u_crit_c05']:>7.1f} {rp['u_crit_c1']:>7.1f} {uc_str:>19}"
+        )
 
 
 if __name__ == "__main__":

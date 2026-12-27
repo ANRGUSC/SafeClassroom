@@ -1,0 +1,15 @@
+name: safe-classroom-rl
+channels:
+  - defaults
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+      - gymnasium>=0.29.0
+      - numpy>=1.24.0
+      - torch>=2.0.0
+      - matplotlib>=3.7.0
+      - pandas>=2.0.0
+      - scipy>=1.11.0
+      - -e ./campus_gym
