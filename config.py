@@ -10,8 +10,9 @@ NUM_ACTION_LEVELS = 3           # {0%, 50%, 100%} occupancy -> {0, 50, 100}
 OMEGA_VALUES      = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
 EXTRA_REGIME_OMEGAS = [0.2, 0.4, 0.6]
 
-TRAIN_RISK_TYPE   = "sinusoidal"
-REAL_DATA_FILE    = "weekly_risk_sample_b.csv"   # strictly final evaluation only
+TRAIN_RISK_TYPE      = "sinusoidal"
+REAL_DATA_FILE       = "data/weekly_risk_sample_b.csv"         # strictly final evaluation only
+HISTORICAL_DATA_FILE = "data/aggregated_weekly_risk_levels.csv" # 73-week historical LA County risk series
 
 # ── Dimensionless Regimes (alpha_tilde, beta_tilde) ───────────
 # Raw parameters are derived as alpha = alpha_tilde / TOTAL_STUDENTS,

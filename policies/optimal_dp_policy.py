@@ -17,8 +17,13 @@ Also provides `compute_validation_references(...)` to compute and cache
 
 import json
 import os
+import sys
 import time
 from typing import Dict, List, Optional, Tuple
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 import numpy as np
 

@@ -23,7 +23,12 @@ Usage:
 
 import argparse
 import os
+import sys
 from typing import Dict, List, Optional
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 import numpy as np
 import pandas as pd
@@ -33,6 +38,7 @@ from config import (
     EVAL_SEEDS_SINUSOIDAL,
     EXTRA_REGIME_OMEGAS,
     GAMMA,
+    HISTORICAL_DATA_FILE,
     MAX_WEEKS,
     NUM_ACTION_LEVELS,
     OMEGA_VALUES,
@@ -42,8 +48,8 @@ from config import (
     TOTAL_STUDENTS,
     get_regime_params,
 )
-from evaluate import build_upper_bound_solver, make_myopic_policy, rollout
-from optimal_dp_policy import solve_rolling_horizon_step
+from experiments.evaluate import build_upper_bound_solver, make_myopic_policy, rollout
+from policies.optimal_dp_policy import solve_rolling_horizon_step
 
 REGIME_ORDER = ["baseline", "indoor_amplifying", "severe", "low_community"]
 
@@ -92,7 +98,7 @@ def make_rolling_horizon_policy(
 
 
 def load_historical_4windows(
-    csv_path: str = "aggregated_weekly_risk_levels.csv",
+    csv_path: str = HISTORICAL_DATA_FILE,
     max_weeks: int = MAX_WEEKS,
 ) -> List[Dict]:
     """
@@ -190,7 +196,7 @@ def run_rolling_horizon_eval(
     horizons: List[int],
     results_dir: str = RESULTS_DIR,
     eval_mode: str = "both",
-    historical_csv: str = "aggregated_weekly_risk_levels.csv",
+    historical_csv: str = HISTORICAL_DATA_FILE,
     gamma: float = GAMMA,
 ) -> Dict[str, str]:
     out_dir = os.path.join(results_dir, "rolling_horizon")
@@ -376,7 +382,7 @@ def main():
     parser.add_argument("--regime", choices=REGIME_ORDER + ["all"], default="all")
     parser.add_argument("--horizons", type=str, default="1,2,3,5")
     parser.add_argument("--eval-mode", choices=["sinusoidal", "data", "both"], default="both")
-    parser.add_argument("--historical-csv", type=str, default="aggregated_weekly_risk_levels.csv")
+    parser.add_argument("--historical-csv", type=str, default=HISTORICAL_DATA_FILE)
     args = parser.parse_args()
 
     regimes = REGIME_ORDER if args.regime == "all" else [args.regime]

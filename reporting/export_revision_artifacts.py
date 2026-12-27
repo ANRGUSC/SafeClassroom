@@ -40,7 +40,12 @@ import argparse
 import json
 import os
 import re
+import sys
 from typing import Dict, List, Optional, Tuple
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 import matplotlib
 matplotlib.use("Agg")
@@ -48,7 +53,13 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from config import EXTRA_REGIME_OMEGAS, OMEGA_VALUES, SAFETY_PERTURBATION_LEVELS, TOTAL_STUDENTS
+from config import (
+    EXTRA_REGIME_OMEGAS,
+    HISTORICAL_DATA_FILE,
+    OMEGA_VALUES,
+    SAFETY_PERTURBATION_LEVELS,
+    TOTAL_STUDENTS,
+)
 
 REGIME_ORDER = ["baseline", "indoor_amplifying", "severe", "low_community"]
 REGIME_SHORT = {
@@ -395,7 +406,7 @@ def make_rev_fig4(baseline_dir: str, fig_dir: str) -> None:
 # ============================================================
 
 def make_rev_fig9(baseline_dir: str, fig_dir: str) -> None:
-    agg_csv = "aggregated_weekly_risk_levels.csv"
+    agg_csv = HISTORICAL_DATA_FILE
     meta_path = os.path.join(baseline_dir, "paired_stats", "historical_windows_metadata.json")
     h4_path = os.path.join(baseline_dir, "paired_stats", "historical_4windows_summary.csv")
     if not all(os.path.exists(p) for p in (agg_csv, meta_path, h4_path)):

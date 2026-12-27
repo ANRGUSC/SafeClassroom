@@ -73,11 +73,11 @@ def _run_cmd(cmd: List[str], label: str, single_thread_blas: bool = True) -> Non
 
 def run_quick_demo(py: str, quick_dir: str, workers: int) -> None:
     os.makedirs(quick_dir, exist_ok=True)
-    _run_cmd([py, "test_env_consistency.py"], "Quick 1/3 — Environment, DP & Tie-Breaking Consistency Tests")
+    _run_cmd([py, "tests/test_env_consistency.py"], "Quick 1/3 — Environment, DP & Tie-Breaking Consistency Tests")
     for ag_name, script, lr in [
-        ("ddqn_replay", "double_dqn.py", "0.001"),
-        ("ppo_discrete", "ppo_agent.py", "0.003"),
-        ("ppo_continuous", "ppo_continuous_new.py", "0.01"),
+        ("ddqn_replay", "agents/double_dqn.py", "0.001"),
+        ("ppo_discrete", "agents/ppo_agent.py", "0.003"),
+        ("ppo_continuous", "agents/ppo_continuous_new.py", "0.01"),
     ]:
         _run_cmd(
             [
@@ -96,7 +96,7 @@ def run_quick_demo(py: str, quick_dir: str, workers: int) -> None:
         )
     _run_cmd(
         [
-            py, "evaluate.py",
+            py, "experiments/evaluate.py",
             "--pilot",
             "--regime", "baseline",
             "--omega", "0.4",
@@ -109,9 +109,9 @@ def run_quick_demo(py: str, quick_dir: str, workers: int) -> None:
 
 def run_tuning(py: str, rdir: str, args) -> None:
     tune_scripts = [
-        ("ddqn_replay", "double_dqn.py", None),
-        ("ppo_discrete", "ppo_agent.py", None),
-        ("ppo_continuous", "ppo_continuous_new.py", "0.0003,0.001,0.003,0.01,0.02"),
+        ("ddqn_replay", "agents/double_dqn.py", None),
+        ("ppo_discrete", "agents/ppo_agent.py", None),
+        ("ppo_continuous", "agents/ppo_continuous_new.py", "0.0003,0.001,0.003,0.01,0.02"),
     ]
     for ag_name, script, lrs_override in tune_scripts:
         cmd = [
@@ -131,9 +131,9 @@ def run_tuning(py: str, rdir: str, args) -> None:
 
 def run_training(py: str, rdir: str, args) -> None:
     train_scripts = [
-        ("ddqn_replay", "double_dqn.py"),
-        ("ppo_discrete", "ppo_agent.py"),
-        ("ppo_continuous", "ppo_continuous_new.py"),
+        ("ddqn_replay", "agents/double_dqn.py"),
+        ("ppo_discrete", "agents/ppo_agent.py"),
+        ("ppo_continuous", "agents/ppo_continuous_new.py"),
     ]
     for reg in REGIME_ORDER:
         for ag_name, script in train_scripts:
@@ -213,17 +213,17 @@ def main() -> None:
     print("=" * 92, flush=True)
 
     # Stage 0: Consistency checks, validation references, threshold curves
-    _run_cmd([py, "test_env_consistency.py"], "Stage 0a — Environment, DP & Tie-Breaking Consistency Tests")
+    _run_cmd([py, "tests/test_env_consistency.py"], "Stage 0a — Environment, DP & Tie-Breaking Consistency Tests")
     if not os.path.exists(VAL_REFS_FILE):
         _run_cmd(
-            [py, "optimal_dp_policy.py", "--val-refs", "--include-severe"],
+            [py, "policies/optimal_dp_policy.py", "--val-refs", "--include-severe"],
             "Stage 0b — Compute Validation Reference Cache (val_refs.json)",
         )
     dst_refs = os.path.join(rdir, "val_refs.json")
     if os.path.exists(VAL_REFS_FILE) and os.path.abspath(VAL_REFS_FILE) != os.path.abspath(dst_refs):
         shutil.copy2(VAL_REFS_FILE, dst_refs)
     _run_cmd(
-        [py, "threshold_behavior.py", "--results-dir", rdir],
+        [py, "policies/threshold_behavior.py", "--results-dir", rdir],
         "Stage 0c — Critical Capacity Curves & Risk Traces",
     )
 
@@ -242,7 +242,7 @@ def main() -> None:
     # Stage 3: Main Evaluation, Reporting-Error Sweep & Policy Structure Analysis
     _run_cmd(
         [
-            py, "evaluate.py",
+            py, "experiments/evaluate.py",
             "--pilot", "--noise-sweep",
             "--regime", "all",
             "--eval-mode", "both",
@@ -251,17 +251,17 @@ def main() -> None:
         "Stage 3a — Multi-Checkpoint Evaluation & Reporting-Error Sweep (all 4 settings)",
     )
     _run_cmd(
-        [py, "analyze_policies.py", "--regime", "all", "--results-dir", rdir],
+        [py, "experiments/analyze_policies.py", "--regime", "all", "--results-dir", rdir],
         "Stage 3b — Policy Maps, Spearman Correlations, Constant Slices & Visited-State Audit",
     )
 
     # Stage 4: Rolling-Horizon Controller, Paired Bootstrap, Limits, I0 & Historical Windows
     _run_cmd(
-        [py, "rolling_horizon_policy.py", "--results-dir", rdir, "--regime", "all"],
+        [py, "policies/rolling_horizon_policy.py", "--results-dir", rdir, "--regime", "all"],
         "Stage 4a — Rolling-Horizon Controller (H = 1, 2, 3, 5; U_3 & U_any)",
     )
     _run_cmd(
-        [py, "paired_stats_and_compliance.py", "--results-dir", rdir, "--regime", "all"],
+        [py, "experiments/paired_stats_and_compliance.py", "--results-dir", rdir, "--regime", "all"],
         "Stage 4b — Paired Bootstrap CIs, Recommendations, Limits, I0 Sweep & 4 Historical Windows",
     )
 
@@ -270,7 +270,7 @@ def main() -> None:
         os.makedirs(sdir, exist_ok=True)
         _run_cmd(
             [
-                py, "run_sensitivity_suite.py",
+                py, "experiments/run_sensitivity_suite.py",
                 "--stage", "phase2",
                 "--baseline-dir", rdir,
                 "--out-dir", sdir,
@@ -283,7 +283,7 @@ def main() -> None:
         )
         _run_cmd(
             [
-                py, "run_sensitivity_suite.py",
+                py, "experiments/run_sensitivity_suite.py",
                 "--stage", "phase3",
                 "--baseline-dir", rdir,
                 "--out-dir", sdir,
@@ -300,33 +300,33 @@ def main() -> None:
             ("eval-phase3", "Stage 5c — Re-evaluate Retrained Checkpoints on 2x2 Infection Models"),
         ]:
             _run_cmd(
-                [py, "run_sensitivity_suite.py", "--stage", stg, "--baseline-dir", rdir, "--out-dir", sdir],
+                [py, "experiments/run_sensitivity_suite.py", "--stage", stg, "--baseline-dir", rdir, "--out-dir", sdir],
                 lbl,
             )
 
     # Stage 6: Controller Comparisons (incl. time-aware PPO & stationary controller) & Parameter Mismatch
     if os.path.isdir(os.path.join(sdir, "b2_obs_time")):
         _run_cmd(
-            [py, "controller_comparison.py", "--results-dir", rdir, "--sens-dir", sdir],
+            [py, "experiments/controller_comparison.py", "--results-dir", rdir, "--sens-dir", sdir],
             "Stage 6a — Controller Contrasts, Time-Aware PPO vs. Controller & Stationary Cost",
         )
     if not args.skip_mismatch:
         _run_cmd(
-            [py, "parameter_mismatch.py", "--results-dir", rdir, "--workers", str(args.workers)],
+            [py, "experiments/parameter_mismatch.py", "--results-dir", rdir, "--workers", str(args.workers)],
             "Stage 6b — Wrong Transmission Parameters Sweep (0.5x to 1.5x)",
         )
 
     # Stage 7: Publication Figures & Booktabs LaTeX Tables
     _run_cmd(
-        [py, "generate_paper_figures.py", "--results-dir", rdir],
+        [py, "reporting/generate_paper_figures.py", "--results-dir", rdir],
         "Stage 7a — Core Paper Figures (PNG + Vector PDF)",
     )
     _run_cmd(
-        [py, "export_latex_tables.py", "--results-dir", rdir],
+        [py, "reporting/export_latex_tables.py", "--results-dir", rdir],
         "Stage 7b — Core LaTeX Tables",
     )
     _run_cmd(
-        [py, "export_revision_artifacts.py", "--baseline-dir", rdir, "--sens-dir", sdir],
+        [py, "reporting/export_revision_artifacts.py", "--baseline-dir", rdir, "--sens-dir", sdir],
         "Stage 7c — Extended Figures & LaTeX Tables (Rolling-Horizon, Historical, Ablations, 2x2)",
     )
 

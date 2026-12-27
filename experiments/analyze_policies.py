@@ -35,7 +35,12 @@ import argparse
 import glob
 import json
 import os
+import sys
 from typing import Dict, List, Tuple
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 import numpy as np
 import pandas as pd
@@ -45,7 +50,7 @@ from scipy.special import ndtr
 from scipy.stats import spearmanr
 
 from campus_gym.envs.campus_gym_env import ClassroomGymEnv, estimate_infected_students
-from optimal_dp_policy import argmax_smallest_tie
+from policies.optimal_dp_policy import argmax_smallest_tie
 from config import (
     EVAL_SEEDS_SINUSOIDAL,
     EXTRA_REGIME_OMEGAS,

@@ -25,7 +25,12 @@ Usage:
 
 import argparse
 import os
+import sys
 from typing import Dict, List, Tuple
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 import numpy as np
 import pandas as pd
@@ -34,14 +39,15 @@ from config import (
     EVAL_SEEDS_SINUSOIDAL,
     EXTRA_REGIME_OMEGAS,
     GAMMA,
+    HISTORICAL_DATA_FILE,
     MAX_WEEKS,
     OMEGA_VALUES,
     RESULTS_DIR,
     get_regime_params,
 )
-from evaluate import load_multi_checkpoints, make_cc_policy, rollout
-from paired_stats_and_compliance import classify_table9_l_vs_m, paired_bootstrap_diff_ci
-from rolling_horizon_policy import load_historical_4windows, make_rolling_horizon_policy
+from experiments.evaluate import load_multi_checkpoints, make_cc_policy, rollout
+from experiments.paired_stats_and_compliance import classify_table9_l_vs_m, paired_bootstrap_diff_ci
+from policies.rolling_horizon_policy import load_historical_4windows, make_rolling_horizon_policy
 
 REGIME_ORDER = ["baseline", "indoor_amplifying", "severe", "low_community"]
 
@@ -231,7 +237,7 @@ def run_part_b3(results_dir: str, out_dir: str, n_boot: int = 10_000) -> Tuple[p
     """
     eval_seeds = list(EVAL_SEEDS_SINUSOIDAL)
     W = len(eval_seeds)
-    hist_windows = load_historical_4windows("aggregated_weekly_risk_levels.csv", MAX_WEEKS)
+    hist_windows = load_historical_4windows(HISTORICAL_DATA_FILE, MAX_WEEKS)
     rolling_raw = pd.read_csv(os.path.join(results_dir, "rolling_horizon", "rolling_raw.csv"))
 
     synth_rows: List[Dict] = []

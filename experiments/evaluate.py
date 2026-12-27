@@ -22,10 +22,15 @@ Outputs (per eval mode, in evaluation_results_{sinusoidal,data}/):
 """
 
 import os
+import sys
 import json
 import argparse
 import colorsys
 import warnings
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 import numpy as np
 import pandas as pd
@@ -45,7 +50,7 @@ from config import (
     SAFETY_Z, SAFETY_PERTURBATION_LEVELS, TRAIN_RISK_TYPE, get_regime_params
 )
 from campus_gym.envs.campus_gym_env import ClassroomGymEnv, estimate_infected_students
-from optimal_dp_policy import UpperBoundSolver, argmax_smallest_tie
+from policies.optimal_dp_policy import UpperBoundSolver, argmax_smallest_tie
 
 # ============================================================
 # 0. CONFIGURATION

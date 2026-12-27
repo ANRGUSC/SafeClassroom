@@ -38,6 +38,10 @@ import sys
 import time
 from typing import Dict, List, Tuple
 
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
 # Enforce single-threaded BLAS/OpenMP per worker before importing numpy/torch
 for _env_k in (
     "OMP_NUM_THREADS",
@@ -56,6 +60,7 @@ from config import (
     EVAL_SEEDS_SINUSOIDAL,
     EXTRA_REGIME_OMEGAS,
     GAMMA,
+    HISTORICAL_DATA_FILE,
     MAX_EPISODES,
     MAX_WEEKS,
     OMEGA_VALUES,
@@ -66,7 +71,7 @@ from config import (
     VAL_SEEDS,
     get_regime_params,
 )
-from evaluate import (
+from experiments.evaluate import (
     build_upper_bound_solver,
     load_multi_checkpoints,
     make_cc_policy,
@@ -74,13 +79,13 @@ from evaluate import (
     optimal_threshold_search,
     rollout,
 )
-from optimal_dp_policy import compute_validation_references
-from paired_stats_and_compliance import (
+from policies.optimal_dp_policy import compute_validation_references
+from experiments.paired_stats_and_compliance import (
     classify_against_delta,
     paired_bootstrap_diff_ci,
     trajectory_bootstrap_rate_ci,
 )
-from rolling_horizon_policy import load_historical_4windows, make_rolling_horizon_policy
+from policies.rolling_horizon_policy import load_historical_4windows, make_rolling_horizon_policy
 
 REGIME_ORDER = ["baseline", "indoor_amplifying", "severe", "low_community"]
 
@@ -153,7 +158,7 @@ def run_stage_b1(args):
 
     # --- B1a: Option 1 tuning (10 tune seeds, 4,000 eps) for ppo_cat101 ---
     tune_cmd = [
-        py, "ppo_agent.py",
+        py, "agents/ppo_agent.py",
         "--stage", "tune",
         "--num-action-levels", "101",
         "--entropy-coef", str(ENT_COEF_CAT101_SCALED),
@@ -169,7 +174,7 @@ def run_stage_b1(args):
     # --- B1a: Full training across all 4 regimes (all 15 cells, K=10, 4,000 eps) ---
     for reg in REGIME_ORDER:
         train_cmd = [
-            py, "ppo_agent.py",
+            py, "agents/ppo_agent.py",
             "--stage", "train",
             "--regime", reg,
             "--num-action-levels", "101",
@@ -190,7 +195,7 @@ def run_stage_b1(args):
 
         # 1) ppo_cat101 with RAW matched entropy (0.01) and shared lr = 0.003
         _run_cmd([
-            py, "ppo_agent.py",
+            py, "agents/ppo_agent.py",
             "--stage", "train",
             "--regime", reg,
             "--omega", om_str,
@@ -208,7 +213,7 @@ def run_stage_b1(args):
 
         # 2) ppo_cat101 with ln-normalized entropy (0.0023805) and shared lr = 0.003
         _run_cmd([
-            py, "ppo_agent.py",
+            py, "agents/ppo_agent.py",
             "--stage", "train",
             "--regime", reg,
             "--omega", om_str,
@@ -226,7 +231,7 @@ def run_stage_b1(args):
 
         # 3) ppo_continuous with shared lr = 0.003 and its default entropy (0.002)
         _run_cmd([
-            py, "ppo_continuous_new.py",
+            py, "agents/ppo_continuous_new.py",
             "--stage", "train",
             "--regime", reg,
             "--omega", om_str,
@@ -243,7 +248,7 @@ def run_stage_b1(args):
 
         # 4) ppo_continuous with shared lr = 0.003 AND raw matched entropy (0.01)
         _run_cmd([
-            py, "ppo_continuous_new.py",
+            py, "agents/ppo_continuous_new.py",
             "--stage", "train",
             "--regime", reg,
             "--omega", om_str,
@@ -273,7 +278,7 @@ def run_stage_obs_ablation(args, obs_mode: str):
         om_str = ",".join(str(w) for w in omegas)
 
         _run_cmd([
-            py, "ppo_agent.py",
+            py, "agents/ppo_agent.py",
             "--stage", "train",
             "--regime", reg,
             "--omega", om_str,
@@ -289,7 +294,7 @@ def run_stage_obs_ablation(args, obs_mode: str):
         ], f"{sub_name} Train ppo_discrete_{obs_mode} ({reg})")
 
         _run_cmd([
-            py, "ppo_continuous_new.py",
+            py, "agents/ppo_continuous_new.py",
             "--stage", "train",
             "--regime", reg,
             "--omega", om_str,
@@ -364,7 +369,7 @@ def evaluate_phase2(args):
     os.makedirs(b1_dir, exist_ok=True)
     os.makedirs(obs_eval_dir, exist_ok=True)
 
-    hist_windows = load_historical_4windows("aggregated_weekly_risk_levels.csv", MAX_WEEKS)
+    hist_windows = load_historical_4windows(HISTORICAL_DATA_FILE, MAX_WEEKS)
     eval_seed_d = int(EVAL_SEEDS_DATA[0])
 
     rep_cell_set = {(reg, om) for reg, omegas in REP_CELLS for om in omegas}
@@ -941,21 +946,21 @@ def run_stage_c1_retrain(args):
             ]
 
             _run_cmd(
-                [py, "double_dqn.py", "--lr", str(DEFAULT_DDQN_LR)] + common_flags,
+                [py, "agents/double_dqn.py", "--lr", str(DEFAULT_DDQN_LR)] + common_flags,
                 f"C1 Retrain ddqn_replay ({arm_name} | {reg})",
             )
             _run_cmd(
-                [py, "ppo_agent.py", "--lr", str(DEFAULT_PPOD_LR)] + common_flags,
+                [py, "agents/ppo_agent.py", "--lr", str(DEFAULT_PPOD_LR)] + common_flags,
                 f"C1 Retrain ppo_discrete ({arm_name} | {reg})",
             )
             _run_cmd(
-                [py, "ppo_continuous_new.py", "--lr", str(DEFAULT_PPOC_LR)] + common_flags,
+                [py, "agents/ppo_continuous_new.py", "--lr", str(DEFAULT_PPOC_LR)] + common_flags,
                 f"C1 Retrain ppo_continuous ({arm_name} | {reg})",
             )
             if not args.skip_cat101_phase3:
                 _run_cmd(
                     [
-                        py, "ppo_agent.py",
+                        py, "agents/ppo_agent.py",
                         "--num-action-levels", "101",
                         "--lr", str(DEFAULT_CAT101_LR),
                         "--entropy-coef", str(ENT_COEF_CAT101_SCALED),

@@ -29,9 +29,14 @@ Usage:
 
 import argparse
 import os
+import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from typing import Dict, List, Tuple
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
@@ -49,15 +54,15 @@ from config import (
     RESULTS_DIR,
     get_regime_params,
 )
-from evaluate import (
+from experiments.evaluate import (
     build_upper_bound_solver,
     load_multi_checkpoints,
     make_cc_policy,
     make_myopic_policy,
     rollout,
 )
-from paired_stats_and_compliance import classify_table9_l_vs_m, paired_bootstrap_diff_ci
-from rolling_horizon_policy import make_rolling_horizon_policy
+from experiments.paired_stats_and_compliance import classify_table9_l_vs_m, paired_bootstrap_diff_ci
+from policies.rolling_horizon_policy import make_rolling_horizon_policy
 
 REGIME_ORDER = ["baseline", "indoor_amplifying", "severe", "low_community"]
 ACTIVE_AGENTS = ["ddqn_replay", "ppo_discrete", "ppo_continuous"]

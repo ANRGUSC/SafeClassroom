@@ -8,8 +8,13 @@ Run:
 
 import os
 import random
+import sys
 import tempfile
 import numpy as np
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from config import (
     TOTAL_STUDENTS,
@@ -26,15 +31,15 @@ from config import (
     get_regime_params,
 )
 from campus_gym.envs.campus_gym_env import ClassroomGymEnv, estimate_infected_students
-from optimal_dp_policy import (
+from policies.optimal_dp_policy import (
     UpperBoundSolver,
     argmax_smallest_tie,
     myopic_select_capacity,
     myopic_select_discrete_action,
     solve_rolling_horizon_step,
 )
-from evaluate import make_cc_policy, make_myopic_policy
-from threshold_behavior import critical_capacity
+from experiments.evaluate import make_cc_policy, make_myopic_policy
+from policies.threshold_behavior import critical_capacity
 
 
 def test_seed_pool_disjointness():

@@ -21,8 +21,13 @@ import json
 import math
 import os
 import random
+import sys
 import time
 from typing import Dict, List, Optional, Tuple
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 import numpy as np
 import torch
@@ -53,7 +58,7 @@ from config import (
     WARMUP_CHECKS_DDQN,
     get_regime_params,
 )
-from optimal_dp_policy import compute_validation_references
+from policies.optimal_dp_policy import compute_validation_references
 
 # ============================================================
 # 0. FIXED DDQN HYPERPARAMETERS
@@ -961,7 +966,7 @@ def run_tuning_stage(args, agent_tag: str):
     print(f"Saved: {tuned_lr_json}")
     if not args.no_plots:
         try:
-            from plot_pilot import plot_tuning_overview
+            from reporting.plot_pilot import plot_tuning_overview
             plot_tuning_overview(args.results_dir, agent_tag)
         except Exception as e:
             print(f"Warning: auto-plotting tuning overview failed: {e}")
@@ -1252,7 +1257,7 @@ def run_training_stage(args, agent_tag: str, smoke: bool = False):
 
     if not args.no_plots:
         try:
-            from plot_pilot import generate_training_plots
+            from reporting.plot_pilot import generate_training_plots
             out_regime = "smoke" if smoke else regime
             generate_training_plots(
                 results_dir=args.results_dir,

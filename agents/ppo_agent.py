@@ -21,8 +21,13 @@ import json
 import math
 import os
 import random
+import sys
 import time
 from typing import Dict, List, Optional, Tuple
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 import numpy as np
 import torch
@@ -52,7 +57,7 @@ from config import (
     VAL_SEEDS,
     get_regime_params,
 )
-from optimal_dp_policy import compute_validation_references
+from policies.optimal_dp_policy import compute_validation_references
 
 # ============================================================
 # 0. FIXED PPO-DISCRETE HYPERPARAMETERS
@@ -884,7 +889,7 @@ def summarize_and_select_option1(trials: List[Dict], lr_candidates: List[float],
 
 def _auto_plot_tuning(results_dir: str, agent_tag: str):
     try:
-        from plot_pilot import plot_tuning_overview
+        from reporting.plot_pilot import plot_tuning_overview
         plot_tuning_overview(results_dir, agent_tag)
     except Exception as e:
         print(f"Warning: auto-plotting tuning overview failed: {e}")
@@ -893,7 +898,7 @@ def _auto_plot_tuning(results_dir: str, agent_tag: str):
 def _auto_plot_training(results_dir: str, regime: str, agent_tag: str,
                         omegas: List[float], alpha: float, beta: float):
     try:
-        from plot_pilot import generate_training_plots
+        from reporting.plot_pilot import generate_training_plots
         generate_training_plots(
             results_dir=results_dir, regime=regime, agent_tags=[agent_tag],
             omegas=omegas, alpha=alpha, beta=beta,

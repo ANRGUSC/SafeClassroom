@@ -35,7 +35,12 @@ Usage:
 import argparse
 import json
 import os
+import sys
 from typing import Dict, List, Tuple
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 import numpy as np
 import pandas as pd
@@ -45,6 +50,7 @@ from config import (
     EVAL_SEEDS_SINUSOIDAL,
     EXTRA_REGIME_OMEGAS,
     GAMMA,
+    HISTORICAL_DATA_FILE,
     MAX_WEEKS,
     OMEGA_VALUES,
     REAL_DATA_FILE,
@@ -54,7 +60,7 @@ from config import (
     TOTAL_STUDENTS,
     get_regime_params,
 )
-from evaluate import (
+from experiments.evaluate import (
     build_upper_bound_solver,
     load_multi_checkpoints,
     make_cc_policy,
@@ -62,7 +68,7 @@ from evaluate import (
     optimal_threshold_search,
     rollout,
 )
-from rolling_horizon_policy import load_historical_4windows, make_rolling_horizon_policy
+from policies.rolling_horizon_policy import load_historical_4windows, make_rolling_horizon_policy
 
 REGIME_ORDER = ["baseline", "indoor_amplifying", "severe", "low_community"]
 ACTIVE_AGENTS = ["ddqn_replay", "ppo_discrete", "ppo_continuous"]
@@ -735,7 +741,7 @@ def run_historical_multiwindow_eval(
     regimes: List[str],
     results_dir: str,
     out_dir: str,
-    historical_csv: str = "aggregated_weekly_risk_levels.csv",
+    historical_csv: str = HISTORICAL_DATA_FILE,
 ):
     if not os.path.exists(historical_csv):
         print(f"[WARN] Historical CSV not found ({historical_csv}); skipping multi-window evaluation.")
@@ -963,7 +969,7 @@ def main():
                         help="Predeclared practical tolerance fraction of DP_any (Decision D1).")
     parser.add_argument("--delta-floor", type=float, default=2.0,
                         help="Minimum practical tolerance in reward points (Decision D1).")
-    parser.add_argument("--historical-csv", type=str, default="aggregated_weekly_risk_levels.csv")
+    parser.add_argument("--historical-csv", type=str, default=HISTORICAL_DATA_FILE)
     parser.add_argument("--parts", type=str, default="all",
                         help="Comma-separated subset of {contrasts,compliance,i0,historical} or 'all'.")
     args = parser.parse_args()

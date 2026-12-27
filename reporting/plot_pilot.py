@@ -21,7 +21,12 @@ import argparse
 import glob
 import json
 import os
+import sys
 from typing import Dict, List, Optional
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 import matplotlib
 matplotlib.use("Agg")
@@ -42,7 +47,7 @@ from config import (
     TOTAL_STUDENTS,
     get_regime_params,
 )
-from evaluate import (
+from experiments.evaluate import (
     build_upper_bound_solver,
     load_multi_checkpoints,
     make_myopic_policy,
